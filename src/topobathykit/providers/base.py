@@ -156,6 +156,87 @@ def despike_median_deviation(
     return cast(xr.DataArray, da.copy(data=cleaned)), n
 
 
+def mask_offset_plateaus(
+    da: xr.DataArray,
+    min_offset_m: float,
+    min_cells: int = 4,
+    max_cells: int = 400,
+    tolerance_m: float = 1.0,
+    min_ring: int = 4,
+) -> tuple[xr.DataArray, int]:
+    """Mask flat patches whose level is far from that of the cells around them.
+
+    Returns the filtered array and the number of cells masked to NaN.
+
+    A patch is a 4-connected group of finite cells in which neighbors differ by at most
+    ``tolerance_m``. It is masked when all of these hold:
+
+    - it has ``min_cells`` to ``max_cells`` cells (larger flats, such as a shelf or an
+      abyssal plain, are terrain);
+    - its values span at most ``2 * tolerance_m``, so a gentle slope that chains through
+      the tolerance is not a patch;
+    - its median differs by more than ``min_offset_m`` from the median of the finite cells
+      in the one-cell ring (8-connected) around it, of which there are at least ``min_ring``.
+
+    Run it on the provider's native grid, before resampling: a constant patch is exactly
+    flat only there. The case it was written for is GEBCO 2025 on a shelf break, where
+    blocks of 4 to 9 cells about 120 m shallower than the surveyed slope around them are
+    labeled as multibeam (TID 11), so a TID filter cannot remove them.
+    """
+    vals = np.asarray(da.values, dtype=np.float64)
+    if vals.ndim != 2 or vals.size == 0 or min_offset_m <= 0:
+        return da, 0
+
+    from scipy import ndimage
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    ny, nx = vals.shape
+    finite = np.isfinite(vals)
+    idx = np.arange(vals.size).reshape(ny, nx)
+    with np.errstate(invalid="ignore"):
+        link_x = finite[:, :-1] & finite[:, 1:] & (np.abs(vals[:, :-1] - vals[:, 1:]) <= tolerance_m)
+        link_y = finite[:-1, :] & finite[1:, :] & (np.abs(vals[:-1, :] - vals[1:, :]) <= tolerance_m)
+    rows = np.concatenate([idx[:, :-1][link_x], idx[:-1, :][link_y]])
+    cols = np.concatenate([idx[:, 1:][link_x], idx[1:, :][link_y]])
+    graph = coo_matrix((np.ones(rows.size, dtype=np.int8), (rows, cols)), shape=(vals.size, vals.size))
+    n_comp, labels = connected_components(graph, directed=False)
+
+    sizes = np.bincount(labels, minlength=n_comp)
+    candidate = (sizes >= min_cells) & (sizes <= max_cells)
+    if not candidate.any():
+        return da, 0
+
+    # Number the candidate patches 1..K so find_objects bounds each one.
+    lut = np.zeros(n_comp, dtype=np.int64)
+    lut[candidate] = np.arange(1, int(candidate.sum()) + 1)
+    patches = lut[labels].reshape(ny, nx)
+    ring_struct = np.ones((3, 3), dtype=bool)
+
+    drop = np.zeros_like(finite)
+    for k, sl in enumerate(ndimage.find_objects(patches), start=1):
+        if sl is None:
+            continue
+        y0, y1 = max(sl[0].start - 1, 0), min(sl[0].stop + 1, ny)
+        x0, x1 = max(sl[1].start - 1, 0), min(sl[1].stop + 1, nx)
+        window = vals[y0:y1, x0:x1]
+        member = patches[y0:y1, x0:x1] == k
+        level = window[member]
+        if float(level.max() - level.min()) > 2 * tolerance_m:
+            continue
+        ring = ndimage.binary_dilation(member, structure=ring_struct) & ~member & finite[y0:y1, x0:x1]
+        if int(ring.sum()) < min_ring:
+            continue
+        if abs(float(np.median(level)) - float(np.median(window[ring]))) > min_offset_m:
+            drop[y0:y1, x0:x1] |= member
+
+    n = int(drop.sum())
+    if not n:
+        return da, 0
+    cleaned = np.where(drop, np.nan, da.values)
+    return cast(xr.DataArray, da.copy(data=cleaned)), n
+
+
 # --- Grid alignment -----------------------------------------------------------------
 
 # Metres per degree used to convert between ground and geographic resolution. The

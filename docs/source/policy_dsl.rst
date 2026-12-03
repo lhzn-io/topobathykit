@@ -70,6 +70,41 @@ Providers can accept arbitrary metadata or filtering instructions via the ``filt
 - **include_patterns** / **exclude_patterns**: A list of strings (supporting ``fnmatch`` wildcards like ``*``) to whitelist or blacklist specific survey IDs or URLs (e.g. omitting historical or interpolated data from BlueTopo or BAGs). For ``usgs_3dep`` the patterns match the STAC asset file name (e.g. ``USGS_13_n41w074.tif``), the same names ``/analyze`` reports. A glob must match the whole name, so a pattern for text in the middle of a name needs ``*`` on both sides. BlueTopo contributor names look like ``H11445_MB_VR_MLLW.interpolated``, ``GMRT_61m_US3MA1AD`` and ``US,US,graph,Chart 12300_20030301_US3MA1AC_20260417``: ``*.interpolated`` and ``*Chart*`` match them, ``Chart*`` does not. A pattern that starts with ``(?i)`` or ``^`` is a regular expression matched from the start of the name.
 - **keep_gmrt_derived**: ``noaa_bluetopo`` only. On the outer shelf BlueTopo carries NOAA's resampled copy of GMRT, in contributors named ``GMRT_*``. When the policy also has a ``gmrt`` step, these contributors are skipped by default so GMRT is not fused twice (the skip is logged at INFO). Set ``keep_gmrt_derived: true`` to keep them. Kept or not, they are marked ``derived_from: gmrt`` in the provenance.
 - **max_interpolation_gap_m**: Float distance in meters. Any internal `NaN` gap (data holiday) smaller than this physical distance will be natively interpolated via distance-transform morphology by the provider before it is merged. This heals "screen-door" artifacts without blurring the actual survey boundaries.
+- **exclude_tid** / **include_tid**: ``gebco_2025`` only; give one, not both. A list of GEBCO type identifier (TID) codes: cells whose TID is in ``exclude_tid``, or not in ``include_tid``, are dropped. The codes are those GEBCO 2025 publishes (table below); any other value fails validation. Added in 0.3.0.
+- **drop_plateaus**: any provider. Drops small flat patches whose level is far from that of the cells around them, such as the constant blocks some gridded products leave where a fill was pasted into surveyed terrain. A patch is a 4-connected group of cells whose neighbors differ by at most ``tolerance_m`` and whose values span at most twice that. It is dropped when it has ``min_cells`` to ``max_cells`` cells and its median differs by more than ``min_offset_m`` from the median of the one-cell ring around it (at least 4 finite ring cells). Added in 0.3.0.
+
+  .. code-block:: yaml
+
+      - provider: "gebco_2025"
+        operation: "overwrite"
+        filter:
+          exclude_tid: [70]          # pre-generated grids
+          drop_plateaus:
+            min_offset_m: 50         # required
+            min_cells: 4             # default 4
+            max_cells: 400           # default 400; larger flats are terrain (shelf, plains)
+            tolerance_m: 1.0         # default 1.0
+
+  ``drop_plateaus`` runs on the provider's native grid, before alignment to the canvas, because resampling smears a flat patch into its surroundings. Over the 12.3 million cells of 614 cached GEBCO 2025 tiles (northeastern United States and a few test areas), ``min_offset_m: 50`` with the other defaults dropped 8 cells, all on land: a lake 80 m below its rim and a flat summit 71 m above its ring. Lakes and flat summits are real, so on a step that also covers land, check what the filter drops (the step outcome counts it as ``plateaus_masked``, and the log names the cell).
+
+Both filters set dropped cells to NaN, so the cell is treated like any other cell without data: earlier policy steps show through it under ``overwrite`` and transition rules, and ``metric_feather`` blends the step in from the edge of the hole. Where no earlier step has data, the cell stays NaN, apart from the one- and two-pixel gap fill applied to every fused cell. At 15 arc-seconds a dropped GEBCO cell is about 460 m across, so give such areas a layer beneath (or above) that covers them. Step outcomes report the counts as ``tid_masked`` and ``plateaus_masked``.
+
+A policy that uses neither option keeps its cache key from before 0.3.0: options left unset are omitted from the policy content that the key hashes.
+
+.. list-table:: GEBCO 2025 type identifier (TID) codes
+   :header-rows: 1
+   :widths: 10 90
+
+   * - TID
+     - Source
+   * - 0
+     - Land
+   * - 10-17
+     - Direct measurement: 10 singlebeam, 11 multibeam, 12 seismic, 13 isolated sounding, 14 ENC sounding, 15 lidar, 16 optical light sensor, 17 combination of direct methods
+   * - 40-46
+     - Indirect: 40 predicted from satellite gravity, 41 interpolated by computer algorithm, 42 contours from charts, 43 contours from ENCs, 44 bathymetric sounding, 45 predicted from flight-derived gravity, 46 grounded iceberg draft
+   * - 70-72
+     - Unknown: 70 pre-generated grid, 71 unknown source, 72 steering points
 
 Operators
 ---------

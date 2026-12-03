@@ -16,12 +16,55 @@ from rioxarray.merge import merge_arrays
 
 from ..config import get_cache_root
 from ..runtime import should_consolidate
-from .base import Provider, sanitize_elevation_nodata
+from .base import Provider, ProviderFetchError, sanitize_elevation_nodata
 from .registry import registry
 
 logger = logging.getLogger(__name__)
 
 BBox = namedtuple("BBox", ["west", "south", "east", "north"])
+
+
+def mask_by_tid(
+    ds: xr.Dataset, exclude: list[int] | None = None, include: list[int] | None = None
+) -> xr.Dataset:
+    """
+    Drop GEBCO cells by type identifier (TID).
+
+    ``source_id`` holds the TID grid, sliced with the same coordinates as ``elevation``,
+    so the two align cell for cell. Cells in ``exclude`` (or not in ``include``) become
+    NaN in ``elevation`` and 0 in ``source_id``, and their TIDs leave ``provenance_dict``.
+    The count of dropped cells is stored in ``attrs["tid_masked"]``.
+
+    Raises:
+        ProviderFetchError: if ``ds`` has no ``source_id``, which happens for a tile
+            cached without its TID grid. Deleting that tile makes the next fetch store both.
+    """
+    import numpy as np
+
+    if (exclude is None) == (include is None):
+        raise ValueError("Give exactly one of exclude or include.")
+    if "source_id" not in ds:
+        raise ProviderFetchError(
+            "GEBCO data has no TID grid (source_id), so a TID filter cannot be applied; "
+            "delete the cached gebco_2025 tile(s) for this area so they are refetched with TID."
+        )
+
+    tid = ds["source_id"]
+    drop = tid.isin(list(exclude)) if exclude is not None else ~tid.isin(list(include or []))
+    if drop.dims != ds["elevation"].dims or drop.shape != ds["elevation"].shape:
+        raise ProviderFetchError(
+            f"GEBCO TID grid {dict(tid.sizes)} does not match elevation {dict(ds['elevation'].sizes)}"
+        )
+
+    out = ds.copy()
+    out["elevation"] = ds["elevation"].where(~drop)
+    out["source_id"] = tid.where(~drop, 0).astype(tid.dtype)
+    kept = {int(v) for v in np.unique(out["source_id"].values)} - {0}
+    provenance = ds.attrs.get("provenance_dict") or {}
+    out.attrs["provenance_dict"] = {k: v for k, v in provenance.items() if int(k) in kept}
+    out.attrs["tid_masked"] = int(drop.sum())
+    logger.info(f"GEBCO TID filter dropped {out.attrs['tid_masked']} cell(s)")
+    return out
 
 
 class GEBCO2025Provider(Provider):
@@ -95,12 +138,27 @@ class GEBCO2025Provider(Provider):
         **kwargs: Any,
     ) -> xr.DataArray | xr.Dataset:
         """
-        Implements Provider.fetch_layer
+        Implements Provider.fetch_layer.
+
+        Policy options, given under the step's ``filter``:
+
+        - ``exclude_tid``: drop cells whose type identifier (TID) is in this list.
+        - ``include_tid``: keep only cells whose TID is in this list.
+
+        Dropped cells become NaN in ``elevation`` and 0 in ``source_id``, on GEBCO's own
+        grid, so earlier policy steps show through them.
         """
         # Ensure the bbox is in EPSG:4326 for the fetch logic
         lon_min, lat_min, lon_max, lat_max = self._normalize_bbox(bbox, crs)
         bbox_override = BBox(lon_min, lat_min, lon_max, lat_max)
-        return self.fetch(bbox_override=bbox_override)
+        ds = self.fetch(bbox_override=bbox_override)
+
+        options = kwargs.get("filter") or {}
+        exclude = options.get("exclude_tid")
+        include = options.get("include_tid")
+        if exclude is None and include is None:
+            return ds
+        return mask_by_tid(ds, exclude=exclude, include=include)
 
     def get_metadata(self) -> dict[str, Any]:
         """

@@ -16,6 +16,7 @@ General Bathymetric Chart of the Oceans (GEBCO)
     *   **Description**: A continuous terrain model for ocean and land, providing global context at 15 arc-second intervals.
     *   **Citation**: GEBCO Compilation Group (2025) GEBCO 2025 Grid (doi:10.5285/1c44ce9e-0a53-431f-9780-3843464522c5).
     *   **Access**: `GEBCO Grid Download <https://www.gebco.net/data_and_products/gridded_bathymetry_data/>`_
+    *   **Type identifier (TID) grid**: fetched with each 1 x 1 degree elevation tile from the same OPeNDAP server, on the same coordinates, and cached beside it as ``source_id``. Each cell's code says how its depth was obtained (for example 11 multibeam, 40 predicted from satellite gravity, 70 pre-generated grid); :doc:`policy_dsl` lists them. A ``gebco_2025`` step can drop cells by TID with ``exclude_tid`` or ``include_tid``. The TID is a coarse tool: on the Mid-Atlantic Bight shelf break, flat blocks about 120 m shallower than the slope around them are labeled multibeam (TID 11), like the genuine multibeam beside them, so ``drop_plateaus`` is the filter that removes them.
 
 Deep-Water Multibeam (Tier 3.8)
 -------------------------------
