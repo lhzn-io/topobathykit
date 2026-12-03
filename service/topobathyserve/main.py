@@ -235,11 +235,19 @@ def _json_safe(value: Any) -> Any:
         return str(value)
 
 
+def _with_policy_headers(response: Response, policy_name: str, policy_hash: str) -> Response:
+    """Name the policy a fusion response was made with, for formats that carry no attributes."""
+    response.headers["X-Topobathy-Policy"] = policy_name
+    response.headers["X-Topobathy-Policy-Hash"] = policy_hash
+    return response
+
+
 def _build_zarr_attrs(
     ds: xr.Dataset,
     bbox: tuple[float, float, float, float],
     resolution: float,
     policy_name: str,
+    policy_hash: str | None = None,
 ) -> dict[str, Any]:
     crs = None
     if hasattr(ds, "rio") and ds.rio.crs:
@@ -261,6 +269,7 @@ def _build_zarr_attrs(
         # time; global fill (GEBCO, GBR100) keeps its native MSL-like reference.
         "vertical_datum": ds.attrs.get("vertical_datum", "NAVD88"),
         "policy": policy_name,
+        "policy_hash": policy_hash,
         "providers_used": sorted(set(providers_used)),
         "created": datetime.now(UTC).isoformat(),
         "provenance_dict": _json_safe(provenance) if provenance else {},
@@ -410,6 +419,26 @@ def get_view_policy_path(
     return path
 
 
+def resolve_named_policy(name: str, default_policy: Path) -> Path:
+    """The policy file a request names, from the directory that holds the default policy.
+
+    ``name`` is a bare file name, with or without its suffix (``wlis`` and ``wlis.yaml`` name
+    the same file). A name that is not a bare file name is a 400 and a name with no file is a
+    404: a request that names a policy is never served with a different one.
+    """
+    if not name or Path(name).name != name or name in (".", ".."):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid policy name '{name}': give a bare file name; see GET /policies",
+        )
+    candidates = [name] if name.endswith(POLICY_SUFFIXES) else [name + s for s in POLICY_SUFFIXES]
+    for candidate in candidates:
+        path = resolve_policy_file(candidate, [default_policy.parent])
+        if path is not None:
+            return path
+    raise HTTPException(status_code=404, detail=f"Unknown policy '{name}'; see GET /policies")
+
+
 @app.get("/policies")
 def list_policies(default_policy: Annotated[Path, Depends(get_policy_path)]) -> dict[str, Any]:
     """Policies the tile viewer can render with, by the file name its ``policy`` parameter takes.
@@ -547,10 +576,10 @@ def fuse(
         if "source_elevation" in ds_out:
             keep_vars.append("source_elevation")
         ds_out = ds_out[keep_vars]
-        ds_out.attrs = _build_zarr_attrs(ds, bbox_tuple, resolution, policy_path.name)
-        return _zarr_zip_response(ds_out)
+        ds_out.attrs = _build_zarr_attrs(ds, bbox_tuple, resolution, policy_path.name, _phash)
+        return _with_policy_headers(_zarr_zip_response(ds_out), policy_path.name, _phash)
 
-    return _geotiff_response(ds["elevation"], _policy.crs)
+    return _with_policy_headers(_geotiff_response(ds["elevation"], _policy.crs), policy_path.name, _phash)
 
 
 @app.post("/fuse")
@@ -558,18 +587,27 @@ def fuse_post(
     request: FusionRequest,
     policy_path: Annotated[Path, Depends(get_policy_path)],
 ) -> Response:
+    """Fuse a bounding box with the default policy, a named server-side policy, or inline YAML.
+
+    The response names the policy used and its hash: Zarr output in its ``policy`` and
+    ``policy_hash`` attributes, both formats in the ``X-Topobathy-Policy`` and
+    ``X-Topobathy-Policy-Hash`` headers. Inline YAML is recorded as ``custom_override``.
+    """
     fmt = _normalize_output_format(request.format)
 
-    # Dynamic Policy Logic
-    policy_input: Path | str = policy_path
+    if request.policy_yaml and request.policy_name:
+        raise HTTPException(status_code=400, detail="Give policy_name or policy_yaml, not both")
+
+    policy_input: Path | str
     if request.policy_yaml:
         policy_input = request.policy_yaml
+        p_name = "custom_override"
     elif request.policy_name:
-        # Simple lookup: check if a policy with this name exists in policies dir?
-        # For now, let's just log and fallback or fail?
-        # Actually, let's look for it in the same directory as default policy if possible.
-        # But for strict compatibility with instructions, let's prioritize override string.
-        pass
+        policy_input = resolve_named_policy(request.policy_name, policy_path)
+        p_name = policy_input.name
+    else:
+        policy_input = policy_path
+        p_name = policy_path.name
 
     try:
         _policy = (
@@ -601,18 +639,10 @@ def fuse_post(
         if "source_elevation" in ds_out:
             keep_vars.append("source_elevation")
         ds_out = ds_out[keep_vars]
+        ds_out.attrs = _build_zarr_attrs(ds, request.bbox, request.resolution, p_name, _phash)
+        return _with_policy_headers(_zarr_zip_response(ds_out), p_name, _phash)
 
-        # Policy name for metadata
-        p_name = policy_path.name
-        if request.policy_name:
-            p_name = request.policy_name
-        elif request.policy_yaml:
-            p_name = "custom_override"
-
-        ds_out.attrs = _build_zarr_attrs(ds, request.bbox, request.resolution, p_name)
-        return _zarr_zip_response(ds_out)
-
-    return _geotiff_response(ds["elevation"], _policy.crs)
+    return _with_policy_headers(_geotiff_response(ds["elevation"], _policy.crs), p_name, _phash)
 
 
 # Visualization Constants
@@ -1829,8 +1859,15 @@ async def trigger_hydrate(
     start_time = datetime.now(UTC)
     job_id = str(uuid.uuid4())
 
-    # Handle custom policy or default to loaded policy
-    policy_input = request.policy_yaml if request.policy_yaml else str(policy_path)
+    # Inline YAML, a named server-side policy, or the default policy
+    if request.policy_yaml and request.policy_name:
+        raise HTTPException(status_code=400, detail="Give policy_name or policy_yaml, not both")
+    if request.policy_yaml:
+        policy_input = request.policy_yaml
+    elif request.policy_name:
+        policy_input = str(resolve_named_policy(request.policy_name, policy_path))
+    else:
+        policy_input = str(policy_path)
 
     # Compute effective resolution: zoom-based (latitude-aware) or explicit meters
     if request.zoom is not None:
@@ -2038,19 +2075,16 @@ async def analyze_coverage(
     """Dry-run coverage analyzer for a bounding box."""
     from topobathykit.providers.registry import registry
 
-    try:
+    if request.policy_yaml and request.policy_name:
+        raise HTTPException(status_code=400, detail="Give policy_name or policy_yaml, not both")
+    if request.policy_yaml:
         policy_input = request.policy_yaml
-        if not policy_input:
-            if request.policy_name:
-                # If they passed just 'wlis', find it next to the default policy
-                policy_dir = policy_path.parent
-                cand = policy_dir / request.policy_name
-                if not cand.exists() and not cand.suffix:
-                    cand = policy_dir / f"{request.policy_name}.yaml"
-                policy_input = str(cand) if cand.exists() else str(policy_path)
-            else:
-                policy_input = str(policy_path)
+    elif request.policy_name:
+        policy_input = str(resolve_named_policy(request.policy_name, policy_path))
+    else:
+        policy_input = str(policy_path)
 
+    try:
         policy = load_policy_from_str(policy_input) if request.policy_yaml else load_policy(policy_input)
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Invalid policy: {e}") from e

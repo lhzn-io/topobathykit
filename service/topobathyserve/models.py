@@ -35,7 +35,13 @@ class HydrateRequest(BaseModel):
         ge=0,
         le=22,
     )
-    policy_name: str | None = Field(None, description="Name of a server-side policy (e.g., 'wlis')")
+    policy_name: str | None = Field(
+        None,
+        description=(
+            "File name of a policy beside the server's default policy, with or without "
+            "its suffix (e.g., 'wlis'); see GET /policies. An unknown name is a 404."
+        ),
+    )
     policy_yaml: str | None = Field(None, description="Optional raw YAML config to override default policy")
     max_workers: int = Field(
         2, description="Number of workers to use for parallel grid fetching", ge=1, le=16
@@ -60,7 +66,13 @@ class FusionRequest(BaseModel):
     format: str = Field("zarr", description="Output format: zarr or geotiff")
 
     # Dynamic Policy Switching
-    policy_name: str | None = Field(None, description="Name of a server-side policy (e.g., 'wlis')")
+    policy_name: str | None = Field(
+        None,
+        description=(
+            "File name of a policy beside the server's default policy, with or without "
+            "its suffix (e.g., 'wlis'); see GET /policies. An unknown name is a 404."
+        ),
+    )
     policy_yaml: str | None = Field(None, description="Raw YAML policy content to use for this request")
 
 
