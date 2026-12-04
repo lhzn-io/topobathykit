@@ -40,6 +40,7 @@ from topobathykit.providers.base import (
     choose_resampling,
     despike_median_deviation,
     ground_resolution_m,
+    mask_offset_plateaus,
 )
 from topobathykit.providers.registry import registry
 
@@ -274,13 +275,22 @@ def _run_cell(
     step_outcomes: list[dict[str, Any]] = []
 
     def _record(
-        provider: str, status: str, pixels: int = 0, error: str | None = None, despiked: int = 0
+        provider: str,
+        status: str,
+        pixels: int = 0,
+        error: str | None = None,
+        despiked: int = 0,
+        masked: dict[str, int] | None = None,
     ) -> None:
         outcome: dict[str, Any] = {"provider": provider, "status": status, "pixels": int(pixels)}
         if error:
             outcome["error"] = error[:500]
         if despiked:
             outcome["despiked"] = int(despiked)
+        # Native-grid cells dropped by step filters, e.g. {"tid_masked": 12, "plateaus_masked": 8}.
+        for key, count in (masked or {}).items():
+            if count:
+                outcome[key] = int(count)
         step_outcomes.append(outcome)
 
     # 5. Execution Loop
@@ -332,6 +342,7 @@ def _run_cell(
             # A provider that dropped tiles or projects to errors still returns
             # what it has, flagged with a count of the errors.
             fetch_errors = int(getattr(fetched_data, "attrs", {}).get("fetch_errors", 0) or 0)
+            step_masked = {"tid_masked": int(getattr(fetched_data, "attrs", {}).get("tid_masked", 0) or 0)}
 
             # Load the data into memory IMMEDIATELY so we never trigger
             # complex Dask blockwise warnings when filtering or reprojecting!
@@ -377,6 +388,25 @@ def _run_cell(
                 )
                 _record(step.provider, "error", error=f"unexpected shape {fetched_data.shape}")
                 continue
+
+            # --- Offset plateaus, on the provider's native grid ---
+            # Before alignment, because resampling smears a flat patch into its
+            # surroundings. Masked cells become NaN, so earlier steps show through.
+            if step.filter and step.filter.drop_plateaus:
+                plateau = step.filter.drop_plateaus
+                fetched_data, n_plateau = mask_offset_plateaus(
+                    fetched_data,
+                    min_offset_m=plateau.min_offset_m,
+                    min_cells=plateau.min_cells,
+                    max_cells=plateau.max_cells,
+                    tolerance_m=plateau.tolerance_m,
+                )
+                step_masked["plateaus_masked"] = n_plateau
+                if n_plateau:
+                    logger.info(
+                        f"{step.provider}: dropped {n_plateau} native cell(s) in flat patches offset more "
+                        f"than {plateau.min_offset_m} m from their surroundings in cell {cell_bbox}"
+                    )
             # ------------------------------
 
             # Align to Canvas
@@ -461,9 +491,17 @@ def _run_cell(
                     "partial" if fetch_errors else "nodata",
                     error=step_error,
                     despiked=despiked,
+                    masked=step_masked,
                 )
                 continue
-            _record(step.provider, step_status, pixels=valid_pixels, error=step_error, despiked=despiked)
+            _record(
+                step.provider,
+                step_status,
+                pixels=valid_pixels,
+                error=step_error,
+                despiked=despiked,
+                masked=step_masked,
+            )
 
             # 4. Generate Provider Legend & IDs
             legend = generate_provider_legend(policy)

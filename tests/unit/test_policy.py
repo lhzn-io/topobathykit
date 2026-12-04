@@ -179,3 +179,83 @@ def test_example_policies_validate_without_deprecation_warnings() -> None:
         with warnings.catch_warnings():
             warnings.simplefilter("error", FutureWarning)
             FusionPolicy(**yaml.safe_load(path.read_text()))
+
+
+# --- GEBCO TID and plateau filters ------------------------------------------------
+
+# A policy with filter blocks on two steps. Its hash was recorded on 72e0aab, before
+# FilterConfig gained exclude_tid, include_tid and drop_plateaus; it must not change,
+# or every cached cell of a policy with a filter block would be orphaned.
+KEY_STABILITY_POLICY = """
+name: golden
+variables:
+  - name: elevation
+    steps:
+      - provider: gebco_2025
+        operation: overwrite
+      - provider: gmrt
+        operation: metric_feather
+        blend_distance: 500
+        filter:
+          layer: topo-mask
+      - provider: noaa_bluetopo
+        operation: overwrite
+        filter:
+          exclude_patterns: ["*Chart*"]
+          max_deviation: 15
+"""
+KEY_STABILITY_HASH = "2b1e81d0bf8bf184275787dc6758ae148d216bcfa14dd3e82d5920d051612b8e"
+
+
+def test_new_filter_options_leave_existing_policy_hashes_unchanged() -> None:
+    policy = FusionPolicy(**yaml.safe_load(KEY_STABILITY_POLICY))
+    assert hash_policy(policy.model_dump()) == KEY_STABILITY_HASH
+    dumped = policy.variables[0].steps[2].filter.model_dump()  # type: ignore[union-attr]
+    assert not {"exclude_tid", "include_tid", "drop_plateaus"} & set(dumped)
+
+
+@pytest.mark.parametrize(
+    "gebco_filter",
+    [{"exclude_tid": [70]}, {"include_tid": [11, 17]}, {"drop_plateaus": {"min_offset_m": 50}}],
+)
+def test_using_a_new_filter_option_changes_the_hash(gebco_filter: dict[str, Any]) -> None:
+    content = yaml.safe_load(KEY_STABILITY_POLICY)
+    content["variables"][0]["steps"][0]["filter"] = gebco_filter
+    policy = FusionPolicy(**content)
+    assert hash_policy(policy.model_dump()) != KEY_STABILITY_HASH
+    # The option survives a dump and reload, as the runtime's policy cache file does.
+    reloaded = FusionPolicy(**policy.model_dump(mode="json"))
+    assert reloaded == policy
+
+
+def test_tid_filter_parses_on_gebco_step() -> None:
+    step = CompositionStep(provider="gebco_2025", filter={"exclude_tid": [40, 41, 70]})  # type: ignore[arg-type]
+    assert step.filter is not None and step.filter.exclude_tid == [40, 41, 70]
+    plateau = CompositionStep(provider="gmrt", filter={"drop_plateaus": {"min_offset_m": 50}})  # type: ignore[arg-type]
+    assert plateau.filter is not None and plateau.filter.drop_plateaus is not None
+    assert plateau.filter.drop_plateaus.min_cells == 4
+    assert plateau.filter.drop_plateaus.max_cells == 400
+    assert plateau.filter.drop_plateaus.tolerance_m == 1.0
+
+
+@pytest.mark.parametrize(
+    ("provider", "step_filter", "message"),
+    [
+        ("gmrt", {"exclude_tid": [11]}, "only to a gebco_2025 step"),
+        ("gebco_2025", {"exclude_tid": [11], "include_tid": [17]}, "not both"),
+        ("gebco_2025", {"exclude_tid": [11, 99]}, r"does not define: \[99\]"),
+        ("gebco_2025", {"drop_plateaus": {"min_offset_m": 0}}, "greater than 0"),
+        ("gebco_2025", {"drop_plateaus": {"min_offset_m": 50, "min_cells": 1}}, "greater than or equal to 2"),
+        (
+            "gebco_2025",
+            {"drop_plateaus": {"min_offset_m": 50, "min_cells": 9, "max_cells": 4}},
+            "below min_cells",
+        ),
+        ("gebco_2025", {"drop_plateaus": {"min_offset_m": 50, "min_size": 4}}, "Extra inputs"),
+    ],
+)
+def test_invalid_tid_and_plateau_filters_are_rejected(
+    provider: str, step_filter: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(ValidationError, match=message):
+        CompositionStep(provider=provider, filter=step_filter)  # type: ignore[arg-type]
