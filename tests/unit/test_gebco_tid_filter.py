@@ -91,6 +91,7 @@ def test_fetch_layer_applies_the_filter_and_passes_through_without_it(tmp_path: 
 SHELF_BREAK_ARTIFACTS = [(40.015, -70.855, -137.0), (40.025, -70.528, -126.0)]
 
 
+@pytest.mark.integration
 @pytest.mark.network
 @pytest.mark.parametrize(("lat", "lon", "level"), SHELF_BREAK_ARTIFACTS)
 def test_shelf_break_artifacts_are_multibeam_and_dropped_by_plateau_filter(
