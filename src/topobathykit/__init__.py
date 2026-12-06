@@ -1,6 +1,8 @@
 import contextlib
 import logging
 import os
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _pkg_version
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -30,11 +32,17 @@ install_curl_failure_filter()
 from .providers.registry import registry  # noqa: E402
 from .quality import TIDClassifier, source_report  # noqa: E402
 
+try:
+    __version__ = _pkg_version("topobathykit")
+except PackageNotFoundError:  # running from a source tree without an install
+    __version__ = "0+unknown"
+
 # Set up NullHandler to prevent "No handler found" warnings
 logging.getLogger(__name__).addHandler(logging.NullHandler())
 
 __all__ = [
     "TIDClassifier",
+    "__version__",
     "registry",
     "source_report",
 ]
