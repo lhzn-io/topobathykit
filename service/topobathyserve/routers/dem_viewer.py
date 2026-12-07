@@ -528,6 +528,11 @@ def _mosaic_source_to_bin(
     return canvas
 
 
+def _bboxes_intersect(a: list[float] | tuple[float, ...], b: list[float] | tuple[float, ...]) -> bool:
+    """Whether two [west, south, east, north] boxes share any point, edges included."""
+    return a[0] <= b[2] and b[0] <= a[2] and a[1] <= b[3] and b[1] <= a[3]
+
+
 def _cell_in_cluster(attrs: dict[str, Any], cluster_bbox: list[float] | None) -> bool:
     """Check if a cell's geographic bbox overlaps the cluster bbox."""
     if cluster_bbox is None:
@@ -560,17 +565,23 @@ async def get_dataset_meta(
     buffer-length checks remain consistent.  ``full_width`` and ``full_height`` always
     describe the whole build-capped canvas.  Elevations are in ``units`` (metres).
     """
-    meta = _full_dataset_meta(dataset_id)
-    grid = _window_grid(meta, max_dim, _parse_bbox(bbox))
+    req_bbox = _parse_bbox(bbox)
+    meta = _full_dataset_meta(dataset_id, req_bbox)
+    grid = _window_grid(meta, max_dim, req_bbox)
     meta.update({k: grid[k] for k in ("width", "height", "scale", "bounds", "dx", "dy")})
     del meta["full_dx"], meta["full_dy"]
     return meta
 
 
-def _full_dataset_meta(dataset_id: str) -> dict[str, Any]:
-    """Metadata for the whole build-capped canvas, before any bbox crop or LoD cap."""
+def _full_dataset_meta(
+    dataset_id: str, bbox: tuple[float, float, float, float] | None = None
+) -> dict[str, Any]:
+    """Metadata for the whole build-capped canvas, before any bbox crop or LoD cap.
+
+    ``bbox`` only picks the cluster of a split dataset named without its suffix.
+    """
     root = _fused_zarr_root()
-    policy_prefix, dx, dy, cluster_bbox = _parse_dataset_id(root, dataset_id)
+    _id, policy_prefix, dx, dy, cluster_bbox = _parse_dataset_id(root, dataset_id, bbox)
     policy_dir = _resolve_policy_dir(root, policy_prefix)
 
     cells = sorted(policy_dir.glob("*.zarr"))
@@ -691,11 +702,12 @@ async def get_elevation_binary(
     matches ``/meta`` for the same ``bbox`` and ``max_dim``.
     """
     # Resolve the output grid first, so a bad bbox is rejected before any mosaic build.
-    full_meta = _full_dataset_meta(dataset_id)
-    grid = _window_grid(full_meta, max_dim, _parse_bbox(bbox))
+    req_bbox = _parse_bbox(bbox)
+    full_meta = _full_dataset_meta(dataset_id, req_bbox)
+    grid = _window_grid(full_meta, max_dim, req_bbox)
 
     root = _fused_zarr_root()
-    policy_prefix, dx, dy, cluster_bbox = _parse_dataset_id(root, dataset_id)
+    dataset_id, policy_prefix, dx, dy, cluster_bbox = _parse_dataset_id(root, dataset_id, req_bbox)
     policy_dir = _resolve_policy_dir(root, policy_prefix)
 
     # Check for cached binary (invalidate if cell count or canvas changed, or if any
@@ -846,11 +858,12 @@ async def get_provenance_binary(
     Pass ``max_dim`` to receive a nearest-neighbour downsampled grid (categorical-safe),
     and ``bbox`` to crop first, as for ``elevation.bin``.
     """
-    full_meta = _full_dataset_meta(dataset_id)
-    grid = _window_grid(full_meta, max_dim, _parse_bbox(bbox))
+    req_bbox = _parse_bbox(bbox)
+    full_meta = _full_dataset_meta(dataset_id, req_bbox)
+    grid = _window_grid(full_meta, max_dim, req_bbox)
 
     root = _fused_zarr_root()
-    policy_prefix, dx, dy, cluster_bbox = _parse_dataset_id(root, dataset_id)
+    dataset_id, policy_prefix, dx, dy, cluster_bbox = _parse_dataset_id(root, dataset_id, req_bbox)
     policy_dir = _resolve_policy_dir(root, policy_prefix)
 
     cache_bin = policy_dir / f"_mosaic_{dataset_id}_provenance.bin"
@@ -992,7 +1005,7 @@ async def get_cell_at(
 ) -> dict[str, Any]:
     """Return the zarr cell filename whose cell_bbox contains the given lat/lon."""
     root = _fused_zarr_root()
-    policy_prefix, dx, _dy, cluster_bbox = _parse_dataset_id(root, dataset_id)
+    _id, policy_prefix, dx, _dy, cluster_bbox = _parse_dataset_id(root, dataset_id, (lon, lat, lon, lat))
     policy_dir = _resolve_policy_dir(root, policy_prefix)
 
     for cell_path in sorted(policy_dir.glob("*.zarr")):
@@ -1017,7 +1030,7 @@ async def get_cell_at(
 async def clear_dataset_cache(dataset_id: str) -> dict[str, Any]:
     """Delete the cached mosaic binaries so the next load rebuilds from zarr cells."""
     root = _fused_zarr_root()
-    policy_prefix, _dx, _dy, _bbox = _parse_dataset_id(root, dataset_id)
+    dataset_id, policy_prefix, _dx, _dy, _bbox = _parse_dataset_id(root, dataset_id)
     policy_dir = _resolve_policy_dir(root, policy_prefix)
 
     deleted = []
@@ -1031,25 +1044,56 @@ async def clear_dataset_cache(dataset_id: str) -> dict[str, Any]:
     return {"status": "cleared", "deleted": deleted}
 
 
-def _parse_dataset_id(root: Path, dataset_id: str) -> tuple[str, float, float, list[float] | None]:
-    """Parse dataset_id like '313a6513_15m' into (policy_prefix, dx, dy, cluster_bbox).
+def _parse_dataset_id(
+    root: Path, dataset_id: str, bbox: tuple[float, float, float, float] | None = None
+) -> tuple[str, str, float, float, list[float] | None]:
+    """Parse dataset_id like '313a6513_15m' into (id, policy_prefix, dx, dy, cluster_bbox).
 
     Uses list_datasets() to find the matching dataset with its cluster bbox.
     The bbox is used to filter cells to the correct spatial cluster.
+
+    The returned id is the dataset's own, with a cluster suffix if it has one. A cluster
+    suffix follows union-find order, so it appears, and can change, when cells are hydrated
+    far from the rest: on 2026-12-03 hydration added distant 30 m cells to 112bafb5, and
+    "112bafb5_30m" became "112bafb5_30m_1" of ten. So an id without the suffix still names
+    a split dataset, and the request's ``bbox`` picks the cluster it intersects. Without a
+    bbox, or when the bbox meets no cluster or several, the request is refused rather than
+    guessed.
     """
     datasets = _list_datasets_sync(root)
+    matches = [ds for ds in datasets if ds["id"] == dataset_id]
+    if not matches:
+        clusters = [ds for ds in datasets if ds.get("split_of") == dataset_id]
+        if clusters:
+            ids = ", ".join(ds["id"] for ds in clusters)
+            if bbox is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Dataset '{dataset_id}' is split into {ids}: pass bbox, or use one of those ids",
+                )
+            matches = [ds for ds in clusters if _bboxes_intersect(ds["bbox"], bbox)]
+            if not matches:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"No cluster of '{dataset_id}' ({ids}) intersects bbox {list(bbox)}",
+                )
+            if len(matches) > 1:
+                hit = ", ".join(ds["id"] for ds in matches)
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"bbox {list(bbox)} intersects several clusters of '{dataset_id}': {hit}",
+                )
 
-    for ds in datasets:
-        if ds["id"] == dataset_id:
-            policy_hash_full = ds.get("policy_hash_full", "")
-            # Find the policy dir
-            for d in root.iterdir():
-                if d.is_dir() and d.name.startswith(ds["policy_hash"][:8]):
-                    return d.name, ds["dx"], ds["dy"], ds.get("bbox")
-            # Try full hash
-            for d in root.iterdir():
-                if d.is_dir() and policy_hash_full.startswith(d.name):
-                    return d.name, ds["dx"], ds["dy"], ds.get("bbox")
+    for ds in matches:
+        policy_hash_full = ds.get("policy_hash_full", "")
+        # Find the policy dir
+        for d in root.iterdir():
+            if d.is_dir() and d.name.startswith(ds["policy_hash"][:8]):
+                return ds["id"], d.name, ds["dx"], ds["dy"], ds.get("bbox")
+        # Try full hash
+        for d in root.iterdir():
+            if d.is_dir() and policy_hash_full.startswith(d.name):
+                return ds["id"], d.name, ds["dx"], ds["dy"], ds.get("bbox")
 
     raise HTTPException(status_code=404, detail=f"Dataset '{dataset_id}' not found")
 
@@ -1129,8 +1173,8 @@ def _list_datasets_sync(root: Path, source_filter: str | set[str] | None = None)
                 else:
                     res_m = dx
 
-                suffix = f"_{cluster_idx}" if len(clusters) > 1 else ""
-                dataset_id = f"{policy_hash[:8]}_{res_m:.0f}m{suffix}"
+                base_id = f"{policy_hash[:8]}_{res_m:.0f}m"
+                dataset_id = f"{base_id}_{cluster_idx}" if len(clusters) > 1 else base_id
                 # Newest cell write (UTC), to tell re-hydrations of one policy apart.
                 newest = max((_cell_mtime(p) for p, _ in cluster), default=0.0)
                 updated = (
@@ -1154,6 +1198,8 @@ def _list_datasets_sync(root: Path, source_filter: str | set[str] | None = None)
                         "source": cluster[0][1].get("source", "hydrate"),
                         # Cells written before the attribute existed are version 1.
                         "fusion_algo_version": int(cluster[0][1].get("fusion_algo_version", 1)),
+                        # Set on the clusters of a split dataset: the id without the suffix.
+                        **({"split_of": base_id} if len(clusters) > 1 else {}),
                     }
                 )
 

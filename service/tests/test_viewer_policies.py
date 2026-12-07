@@ -99,6 +99,72 @@ def test_datasets_carry_policy_name(cache: Path) -> None:
     assert ds["updated"] is not None
 
 
+@pytest.fixture
+def split(cache: Path) -> tuple[str, dict, dict]:
+    """A third cell 5 degrees east splits the dataset in two: (plain id, near cluster, far cluster)."""
+    _write_cell(cache / "fused_zarr" / "aaaa1111", "far.zarr", 5.0)
+    datasets = client.get("/api/v1/dem/datasets").json()
+    assert len(datasets) == 2
+    near = next(d for d in datasets if d["cell_count"] == 2)
+    far = next(d for d in datasets if d["cell_count"] == 1)
+    assert near["split_of"] == far["split_of"]
+    return near["split_of"], near, far
+
+
+@pytest.mark.parametrize("which", ["near", "far"])
+def test_plain_id_of_split_dataset_resolves_by_bbox(split: tuple[str, dict, dict], which: str) -> None:
+    plain, near, far = split
+    target = near if which == "near" else far
+    w, s, e, n = target["bbox"]
+    bbox = f"{w + 0.005},{s + 0.005},{e - 0.005},{n - 0.005}"
+    meta = client.get(f"/api/v1/dem/datasets/{plain}/meta", params={"bbox": bbox})
+    assert meta.status_code == 200, meta.text
+    own = client.get(f"/api/v1/dem/datasets/{target['id']}/meta", params={"bbox": bbox})
+    assert meta.json() == own.json()
+
+
+def test_plain_id_mosaic_is_cached_under_the_resolved_id(cache: Path, split: tuple[str, dict, dict]) -> None:
+    plain, _near, far = split
+    w, s, e, n = far["bbox"]
+    r = client.get(f"/api/v1/dem/datasets/{plain}/elevation.bin", params={"bbox": f"{w},{s},{e},{n}"})
+    assert r.status_code == 200, r.text
+    names = {p.name for p in (cache / "fused_zarr" / "aaaa1111").glob("_mosaic_*")}
+    assert f"_mosaic_{far['id']}.bin" in names
+    assert f"_mosaic_{plain}.bin" not in names
+
+
+def test_plain_id_of_split_dataset_needs_a_bbox(split: tuple[str, dict, dict]) -> None:
+    plain, near, far = split
+    r = client.get(f"/api/v1/dem/datasets/{plain}/meta")
+    assert r.status_code == 400
+    assert near["id"] in r.json()["detail"] and far["id"] in r.json()["detail"]
+
+
+def test_plain_id_with_bbox_in_no_cluster_is_404(split: tuple[str, dict, dict]) -> None:
+    plain, _near, _far = split
+    r = client.get(f"/api/v1/dem/datasets/{plain}/meta", params={"bbox": "2,0,3,0.03"})
+    assert r.status_code == 404
+
+
+def test_plain_id_with_bbox_spanning_clusters_is_400(split: tuple[str, dict, dict]) -> None:
+    plain, _near, _far = split
+    r = client.get(f"/api/v1/dem/datasets/{plain}/meta", params={"bbox": "0,0,5.03,0.03"})
+    assert r.status_code == 400
+    assert "several" in r.json()["detail"]
+
+
+def test_cell_at_resolves_plain_id_by_the_point(split: tuple[str, dict, dict]) -> None:
+    plain, _near, _far = split
+    r = client.get(f"/api/v1/dem/datasets/{plain}/cell_at", params={"lat": 0.01, "lon": 5.01})
+    assert r.status_code == 200, r.text
+    assert r.json()["cell"] == "far.zarr"
+
+
+def test_unsplit_dataset_is_not_marked_split(cache: Path) -> None:
+    (ds,) = client.get("/api/v1/dem/datasets").json()
+    assert "split_of" not in ds
+
+
 def test_dataset_without_saved_policy_has_no_name(cache: Path) -> None:
     (cache / "policies" / "OuterShelf.aaaa1111.yaml").unlink()
     ds = client.get("/api/v1/dem/datasets").json()[0]
