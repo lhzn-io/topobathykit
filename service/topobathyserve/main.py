@@ -31,12 +31,14 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, 
 from fastapi.responses import FileResponse, RedirectResponse, Response
 from starlette.background import BackgroundTask
 
-from topobathykit import __version__
+from topobathykit import __version__, vintages
 from topobathykit import config as topobathykit_config
 from topobathykit.config import get_cache_root
 from topobathykit.policy.loader import hash_policy, load_policy, load_policy_from_str
 from topobathykit.quality import calculate_spatial_stats
-from topobathykit.runtime import FUSION_ALGO_VERSION, hydrate, run, should_consolidate
+from topobathykit.runtime import FUSION_ALGO_VERSION, PIN_ERRORS, hydrate, run, should_consolidate
+from topobathykit.vdatum import VDatumReleaseUnavailableError
+from topobathykit.vintages import VintageUnavailableError
 
 from . import job_state
 
@@ -236,11 +238,33 @@ def _json_safe(value: Any) -> Any:
         return str(value)
 
 
-def _with_policy_headers(response: Response, policy_name: str, policy_hash: str) -> Response:
-    """Name the policy a fusion response was made with, for formats that carry no attributes."""
+def _with_policy_headers(
+    response: Response, policy_name: str, policy_hash: str, vintage_set: str | None = None
+) -> Response:
+    """Name the policy (and vintage set) a fusion response was made with, for formats that
+    carry no attributes."""
     response.headers["X-Topobathy-Policy"] = policy_name
     response.headers["X-Topobathy-Policy-Hash"] = policy_hash
+    if vintage_set:
+        response.headers["X-Topobathy-Vintage-Set"] = vintage_set
     return response
+
+
+def _resolve_pin(vintage_set: str | None) -> vintages.VintageSet | None:
+    """The stored vintage set a request names, or None for the latest vintages (404 if unknown)."""
+    if not vintage_set:
+        return None
+    try:
+        return vintages.load(vintage_set)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"Unknown vintage set '{vintage_set}'") from exc
+
+
+def _pin_http_error(exc: Exception) -> HTTPException:
+    """409 when a vintage set does not cover the request; 410 when a named vintage is gone."""
+    if isinstance(exc, VintageUnavailableError | VDatumReleaseUnavailableError):
+        return HTTPException(status_code=410, detail=str(exc))
+    return HTTPException(status_code=409, detail=str(exc))
 
 
 def _build_zarr_attrs(
@@ -274,6 +298,10 @@ def _build_zarr_attrs(
         "providers_used": sorted(set(providers_used)),
         "created": datetime.now(UTC).isoformat(),
         "provenance_dict": _json_safe(provenance) if provenance else {},
+        # Upstream data versions (BlueTopo tile vintages, VDatum release, GMRT version) and
+        # the ID that rebuilds from them (vintage_set request parameter).
+        "vintage_set": str(ds.attrs.get("vintage_set") or ""),
+        "source_vintages": vintages.from_attrs(ds.attrs),
     }
 
 
@@ -551,9 +579,13 @@ def fuse(
     north: float | None = Query(None, description="Bounding box north (lat)"),
     resolution: float = Query(30.0, description="Output resolution in meters"),
     format: str = Query("geotiff", description="Output format: geotiff or zarr"),
+    vintage_set: str | None = Query(
+        None, description="Vintage set ID to rebuild from; default the latest vintages"
+    ),
 ) -> Response:
     bbox_tuple = _parse_bbox_params(bbox, west, south, east, north)
     fmt = _normalize_output_format(format)
+    pin = _resolve_pin(vintage_set)
 
     try:
         _policy = load_policy(str(policy_path))
@@ -561,7 +593,9 @@ def fuse(
         logger.info(
             f"GET /fuse policy={policy_path.name} hash={_phash[:8]} bbox={bbox_tuple} res={resolution}m"
         )
-        ds = run(str(policy_path), bbox_tuple, resolution=resolution, use_cache=True)
+        ds = run(str(policy_path), bbox_tuple, resolution=resolution, use_cache=True, pin=pin)
+    except PIN_ERRORS as exc:
+        raise _pin_http_error(exc) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -578,9 +612,13 @@ def fuse(
             keep_vars.append("source_elevation")
         ds_out = ds_out[keep_vars]
         ds_out.attrs = _build_zarr_attrs(ds, bbox_tuple, resolution, policy_path.name, _phash)
-        return _with_policy_headers(_zarr_zip_response(ds_out), policy_path.name, _phash)
+        return _with_policy_headers(
+            _zarr_zip_response(ds_out), policy_path.name, _phash, ds.attrs.get("vintage_set")
+        )
 
-    return _with_policy_headers(_geotiff_response(ds["elevation"], _policy.crs), policy_path.name, _phash)
+    return _with_policy_headers(
+        _geotiff_response(ds["elevation"], _policy.crs), policy_path.name, _phash, ds.attrs.get("vintage_set")
+    )
 
 
 @app.post("/fuse")
@@ -593,8 +631,12 @@ def fuse_post(
     The response names the policy used and its hash: Zarr output in its ``policy`` and
     ``policy_hash`` attributes, both formats in the ``X-Topobathy-Policy`` and
     ``X-Topobathy-Policy-Hash`` headers. Inline YAML is recorded as ``custom_override``.
+    The upstream data versions used are named the same way (``vintage_set`` and
+    ``source_vintages`` attributes, ``X-Topobathy-Vintage-Set`` header); passing that ID
+    back as ``vintage_set`` rebuilds from those versions.
     """
     fmt = _normalize_output_format(request.format)
+    pin = _resolve_pin(request.vintage_set)
 
     if request.policy_yaml and request.policy_name:
         raise HTTPException(status_code=400, detail="Give policy_name or policy_yaml, not both")
@@ -624,7 +666,10 @@ def fuse_post(
             bbox=request.bbox,
             resolution=request.resolution,
             use_cache=True,
+            pin=pin,
         )
+    except PIN_ERRORS as exc:
+        raise _pin_http_error(exc) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -641,9 +686,11 @@ def fuse_post(
             keep_vars.append("source_elevation")
         ds_out = ds_out[keep_vars]
         ds_out.attrs = _build_zarr_attrs(ds, request.bbox, request.resolution, p_name, _phash)
-        return _with_policy_headers(_zarr_zip_response(ds_out), p_name, _phash)
+        return _with_policy_headers(_zarr_zip_response(ds_out), p_name, _phash, ds.attrs.get("vintage_set"))
 
-    return _with_policy_headers(_geotiff_response(ds["elevation"], _policy.crs), p_name, _phash)
+    return _with_policy_headers(
+        _geotiff_response(ds["elevation"], _policy.crs), p_name, _phash, ds.attrs.get("vintage_set")
+    )
 
 
 # Visualization Constants
@@ -1676,6 +1723,39 @@ async def reload_policy_cache() -> dict[str, object]:
     }
 
 
+def _clear_keeping_archive(path: Path, cache_root: Path) -> int:
+    """Delete a provider cache except archived upstream vintages; return how many were kept.
+
+    Archived data sits at most two levels down (``noaa_bluetopo/archive``,
+    ``noaa_bluetopo/zarr/<tile>@<vintage>...``), so two levels are inspected.
+    """
+    import shutil
+
+    kept = 0
+    for child in list(path.iterdir()):
+        if vintages.is_archive_path(child, cache_root):
+            kept += 1
+            continue
+        if not child.is_dir():
+            child.unlink(missing_ok=True)
+            continue
+        protected = [sub for sub in child.iterdir() if vintages.is_archive_path(sub, cache_root)]
+        if not protected:
+            shutil.rmtree(child)
+            continue
+        kept += len(protected)
+        for sub in list(child.iterdir()):
+            if sub in protected:
+                continue
+            if sub.is_dir():
+                shutil.rmtree(sub)
+            else:
+                sub.unlink(missing_ok=True)
+    if kept == 0:
+        shutil.rmtree(path, ignore_errors=True)
+    return kept
+
+
 @app.post("/cache/clear")
 @app.get("/cache/clear")
 async def clear_cache(type: str = "output") -> dict[str, object]:
@@ -1715,8 +1795,8 @@ async def clear_cache(type: str = "output") -> dict[str, object]:
             ]:
                 p = cache_root / subdir
                 if p.exists():
-                    shutil.rmtree(p)
-                    deleted.append(subdir)
+                    kept = _clear_keeping_archive(p, cache_root)
+                    deleted.append(f"{subdir}(archive kept: {kept})" if kept else subdir)
 
         if type in ["orphaned", "cleanup", "all"]:
             count_locks = 0
@@ -1758,6 +1838,7 @@ def _hydrate_subprocess(
     resolution: float,
     max_workers: int = 2,
     target_zoom: int | None = None,
+    pin: vintages.VintageSet | None = None,
 ) -> None:
     """
     Entry point for the hydration subprocess.
@@ -1821,6 +1902,7 @@ def _hydrate_subprocess(
             max_workers=max_workers,
             on_progress=_on_progress,
             target_zoom=target_zoom,
+            pin=pin,
         )
         _hydrate_elapsed = time.time() - _hydrate_start
         state = job_state.read_state(job_id) or state
@@ -1859,6 +1941,8 @@ async def trigger_hydrate(
 
     start_time = datetime.now(UTC)
     job_id = str(uuid.uuid4())
+
+    pin = _resolve_pin(request.vintage_set)
 
     # Inline YAML, a named server-side policy, or the default policy
     if request.policy_yaml and request.policy_name:
@@ -1904,6 +1988,8 @@ async def trigger_hydrate(
     }
     if request.zoom is not None:
         initial_state["zoom"] = request.zoom
+    if request.vintage_set:
+        initial_state["vintage_set"] = request.vintage_set
     job_state.write_state(job_id, initial_state)
 
     # Spawn subprocess
@@ -1916,6 +2002,7 @@ async def trigger_hydrate(
             effective_resolution,
             request.max_workers,
             request.zoom,
+            pin,
         ),
         # Not a daemon: hydrate() runs each cell in its own worker process, which a
         # daemon may not start. Shutdown and cancel terminate it explicitly.

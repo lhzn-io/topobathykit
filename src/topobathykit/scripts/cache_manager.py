@@ -72,6 +72,7 @@ from rich.text import Text
 # Config
 # ---------------------------------------------------------------------------
 from topobathykit.config import get_cache_root
+from topobathykit.vintages import is_archive_path
 
 CACHE_ROOT = get_cache_root()
 
@@ -88,7 +89,7 @@ SOURCE_PATTERNS: dict[str, list[str]] = {
 # Providers that stream from cloud COGs/S3 directly into zarr — no raw files
 # ever land on disk.  Their tier-3 zarr IS their primary source cache.
 # Purging tier 3 for these providers means re-streaming from the network.
-_STREAMING_PROVIDERS: frozenset[str] = frozenset({"noaa_bluetopo", "noaa_topobathy", "usgs_3dep"})
+_STREAMING_PROVIDERS: frozenset[str] = frozenset({"noaa_topobathy", "usgs_3dep"})
 
 _IS_TTY = sys.stdin.isatty() and sys.stdout.isatty()
 
@@ -394,13 +395,9 @@ class CacheTier:
         elif self.number == 4:
             for p in [
                 CACHE_ROOT / "ncei_bag" / "discovery_cache.json",
-                CACHE_ROOT / "noaa_bluetopo" / "tile_url_cache.json",
-                CACHE_ROOT / "noaa_bluetopo" / "BlueTopo_Tile_Scheme.gpkg",
-                CACHE_ROOT / "noaa_bluetopo" / "sidecars",
                 CACHE_ROOT / "metadata" / "ncei_bag_redirects.json",
                 CACHE_ROOT / "metadata" / "noaa_coastal_lidar.json",
                 CACHE_ROOT / "metadata" / "noaa_project_extents.geojson",
-                CACHE_ROOT / "vdatum.sqlite",
             ]:
                 if p.exists():
                     paths.append(p)
@@ -417,7 +414,9 @@ class CacheTier:
                     for pat in patterns:
                         paths.extend(prov_dir.rglob(pat))
 
-        return paths
+        # Archived upstream vintages (BlueTopo tiles and schemes, Zarrs that are the only copy
+        # of a vintage, VDatum offsets, vintage sets) cannot be fetched again: never purge them.
+        return [p for p in paths if not is_archive_path(p, CACHE_ROOT)]
 
     def size_bytes(self) -> int:
         total = 0
@@ -784,7 +783,8 @@ def _gather_status_data() -> _StatusData:
         except Exception:
             d.discovery.append((label, False, 0, 0, 0.0))
     # BlueTopo Tile Scheme (.gpkg — spatial index of tile footprints, not JSON)
-    scheme = CACHE_ROOT / "noaa_bluetopo" / "BlueTopo_Tile_Scheme.gpkg"
+    schemes = sorted((CACHE_ROOT / "noaa_bluetopo" / "schemes").glob("*.gpkg"))
+    scheme = schemes[-1] if schemes else CACHE_ROOT / "noaa_bluetopo" / "BlueTopo_Tile_Scheme.gpkg"
     if scheme.exists():
         stat = scheme.stat()
         d.bluetopo_scheme = (True, stat.st_size, stat.st_mtime)
@@ -951,14 +951,14 @@ def _render_status_report(c: Console, d: _StatusData) -> None:
     scheme_ok, scheme_sz, scheme_mtime = d.bluetopo_scheme
     if scheme_ok:
         t.add_row(
-            "noaa_bluetopo/BlueTopo_Tile_Scheme.gpkg",
+            "noaa_bluetopo/schemes (newest)",
             _fmt_size(scheme_sz),
             "—",
             _fmt_age(now - scheme_mtime),
             Text("OK", style="green"),
         )
     else:
-        t.add_row("noaa_bluetopo/BlueTopo_Tile_Scheme.gpkg", "—", "—", "—", Text("not found", style="dim"))
+        t.add_row("noaa_bluetopo/schemes (newest)", "—", "—", "—", Text("not found", style="dim"))
     # BlueTopo sidecar RAT files
     sc_ok, sc_fail, sc_bytes, sc_mtime = d.bluetopo_sidecars
     if sc_ok + sc_fail > 0:
@@ -1076,7 +1076,7 @@ def _scan_provider_integrity(
             ok = verify_laz_integrity(f) if f.suffix == ".laz" else verify_raster_integrity(f)
             if not ok:
                 counts["corrupt_src"] += 1
-                if clean:
+                if clean and not is_archive_path(f, CACHE_ROOT):
                     f.unlink()
 
     for z_root in [p_dir / "zarr", p_dir]:
@@ -1085,7 +1085,7 @@ def _scan_provider_integrity(
         for z in z_root.glob("*.zarr"):
             if not verify_zarr_integrity(z):
                 counts["corrupt_zarr"] += 1
-                if clean:
+                if clean and not is_archive_path(z, CACHE_ROOT):
                     shutil.rmtree(z)
 
     return counts
@@ -1220,7 +1220,7 @@ def cmd_check(clean: bool = False, lock_timeout: int = 3600) -> None:
                 label, _fmt_size(path.stat().st_size), str(ec), Text("OK", style="green bold")
             )
         except Exception as e:
-            if clean:
+            if clean and not is_archive_path(path, CACHE_ROOT):
                 path.unlink()
                 disco_table.add_row(label, "—", "—", Text("DELETED", style="red bold"))
             else:
@@ -1514,6 +1514,11 @@ def main() -> None:
             "  %(prog)s --purge 1 2 4         # purge multiple tiers\n"
             "  %(prog)s --purge all --dry-run # preview full cache wipe\n"
             "  %(prog)s --purge 5 --yes       # purge raw files, no prompt\n"
+            "  %(prog)s --migrate-vintages    # preview labeling cached data with vintages\n"
+            "  %(prog)s --migrate-vintages --apply\n"
+            "\n"
+            "Purges and --clean keep archived upstream vintages (BlueTopo tiles and schemes,\n"
+            "Zarrs that are the only copy of a vintage, vdatum.sqlite, vintage_sets/).\n"
         ),
     )
     parser.add_argument("--check", action="store_true", help="Integrity audit: read-only scan.")
@@ -1539,9 +1544,30 @@ def main() -> None:
         help="Seconds before a .lock file is considered stale (default: 3600).",
     )
 
+    parser.add_argument(
+        "--migrate-vintages",
+        action="store_true",
+        help=(
+            "Label cached data with upstream vintages: copy VDatum offsets to the release "
+            "table, label BAG and topobathy Zarrs with their VDatum release, name BlueTopo "
+            "Zarrs by tile vintage, and re-key fused cells. Previews unless --apply."
+        ),
+    )
+    parser.add_argument("--apply", action="store_true", help="With --migrate-vintages: make the changes.")
+    parser.add_argument(
+        "--vdatum-release",
+        default="4.8",
+        metavar="RELEASE",
+        help="VDatum release the existing offsets were fetched under (default: 4.8).",
+    )
+
     args = parser.parse_args()
 
-    if args.orphans or args.clean_orphans:
+    if args.migrate_vintages:
+        from topobathykit.scripts.vintage_migration import migrate
+
+        migrate(vdatum_release=args.vdatum_release, dry_run=not args.apply)
+    elif args.orphans or args.clean_orphans:
         _scan_global_orphans(clean=args.clean_orphans, lock_timeout=args.lock_timeout)
     elif args.check or args.clean:
         cmd_check(clean=args.clean, lock_timeout=args.lock_timeout)

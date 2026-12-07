@@ -568,7 +568,9 @@ class Provider(ABC):
             bbox: Tuple of (min_lon, min_lat, max_lon, max_lat).
             resolution: Desired resolution in meters (approximate).
             crs: Coordinate Reference System string (default: EPSG:4326).
-            **kwargs: Additional provider-specific arguments (e.g., filters).
+            **kwargs: Additional provider-specific arguments (e.g., filters). ``pin`` is a
+                vintage set (see `topobathykit.vintages`): a provider that keeps vintages
+                serves the ones it names instead of the latest.
 
         Returns:
             xr.DataArray or xr.Dataset:
@@ -576,8 +578,24 @@ class Provider(ABC):
                 - Detailed Provenance: Returns an `xr.Dataset` containing 'elevation' (float32) and
                   'source_id' (uint32) DataArrays, with a dictionary in `attrs['provenance_dict']`
                   mapping `source_id` integers to source asset names.
+                  A provider that keeps vintages also sets `attrs['source_vintages']`, the
+                  vintage set of the data it returned.
         """
         pass
+
+    def key_vintages(
+        self,
+        bbox: tuple[float, float, float, float],
+        pin: dict[str, dict[str, str]] | None = None,
+    ) -> dict[str, dict[str, str]]:
+        """Vintages a fetch of `bbox` (EPSG:4326) would use, known without fetching data.
+
+        The runtime puts them in the fused-cell cache key, so a restated source builds a new
+        cell beside the old one. Must be cheap: it runs on every cache lookup. Raises
+        `topobathykit.vintages.VintagePinError` if `pin` does not cover the bbox.
+        Default: no vintages.
+        """
+        return {}
 
     @abstractmethod
     def get_metadata(self) -> dict[str, Any]:

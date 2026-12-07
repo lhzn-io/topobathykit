@@ -21,6 +21,7 @@ import rioxarray as rxr
 import xarray as xr
 from filelock import FileLock
 
+from .. import vdatum as vdatum_mod
 from ..config import get_cache_root
 from ..runtime import should_consolidate
 from ..utils.cache import concurrent_lru_cache
@@ -348,6 +349,8 @@ def _read_bag_cached(local_path: Path) -> xr.DataArray | None:
 
                     found_offset = False
                     last_error: Exception | None = None
+                    # Resolved once, so the offset and the release recorded with it agree.
+                    release = vdatum_mod.current_release()
 
                     for cx, cy in candidate_points:
                         try:
@@ -356,7 +359,7 @@ def _read_bag_cached(local_path: Path) -> xr.DataArray | None:
                             if is_ellipsoid:
                                 # Ellipsoid -> NAVD88
                                 offset = VDatumResolver.get_robust_ellipsoid_to_navd88_offset(  # type: ignore
-                                    lat, lon
+                                    lat, lon, release=release
                                 )
                                 logger.info(
                                     f"Applying Ellipsoid->NAVD88 offset of {offset:.3f}m for {filename} "
@@ -365,7 +368,7 @@ def _read_bag_cached(local_path: Path) -> xr.DataArray | None:
                             else:
                                 # MLLW -> NAVD88
                                 offset = VDatumResolver.get_robust_mllw_to_navd88_offset(  # type: ignore
-                                    lat, lon
+                                    lat, lon, release=release
                                 )
                                 logger.info(
                                     f"Applying MLLW->NAVD88 offset of {offset:.3f}m for {filename} "
@@ -398,6 +401,17 @@ def _read_bag_cached(local_path: Path) -> xr.DataArray | None:
                     # Applying offset to Dask array adds a task to the graph (Lazy).
                     if found_offset:
                         elev = elev + offset
+                        # Recorded in the Zarr so a later VDatum release can be applied
+                        # as a correction (vdatum.reoffset) instead of a rebuild.
+                        elev.attrs.update(
+                            vdatum_mod.applied_offset_attrs(
+                                "ellipsoid_navd88" if is_ellipsoid else "mllw_navd88",
+                                offset,
+                                lat,
+                                lon,
+                                release,
+                            )
+                        )
 
                 # --- OPTIMIZATION: Persist the adjusted data to Zarr ---
                 # Zarr allows chunked parallel writes and reads, ideal for this use case.
@@ -1225,15 +1239,21 @@ class BAGProvider(Provider):
 
         provenance_dict: dict[int, dict[str, str]] = {}
         tiles_merged = 0
+        # VDatum release of each BAG merged, for the product's vintage set.
+        vdatum_used: list[dict[str, str]] = []
+        vdatum_release = vdatum_mod.pinned_release(kwargs.get("pin"))
         _log_mem(f"BAG fetch start ({len(urls)} urls)")
 
         for url in urls:
             try:
                 # Load (Lazy/Zarr if available)
-                da = self.fetch_bag(survey_id="unknown_bbox_fetch", download_url=url)
+                da = self.fetch_bag(
+                    survey_id="unknown_bbox_fetch", download_url=url, vdatum_release=vdatum_release
+                )
                 if da is None:
                     logger.warning(f"BAG fetch: Failed to load data from {url}")
                     continue
+                bag_vdatum = vdatum_mod.vintage_of(dict(da.attrs), shifted=True)
 
                 # OPTIMIZATION: Windowed read via rasterio instead of Dask clip.
                 # Computes the pixel window from bounds + transform, reads only
@@ -1302,6 +1322,9 @@ class BAGProvider(Provider):
                     "provider": "ncei_bag",
                     "resolution": res_str,
                 }
+                if bag_vdatum:
+                    provenance_dict[project_uid]["vdatum_release"] = bag_vdatum["release"]
+                    vdatum_used.append(bag_vdatum)
 
                 da_work.name = "elevation"
                 p_source = xr.where(da_work.notnull(), project_uid, 0).astype(np.uint32)
@@ -1412,6 +1435,9 @@ class BAGProvider(Provider):
             )
 
         merged_ds.attrs["provenance_dict"] = provenance_dict
+        vdatum_entry = vdatum_mod.combine_vintages(vdatum_used)
+        if vdatum_entry:
+            merged_ds.attrs["source_vintages"] = {"vdatum": vdatum_entry}
         logger.debug(f"Found NCEI BAG Coverage with provenance {provenance_dict}")
         return cast(xr.Dataset, merged_ds)
 
@@ -1439,10 +1465,16 @@ class BAGProvider(Provider):
         except Exception:
             return None
 
-    def fetch_bag(self, survey_id: str, download_url: str | list[str] | None = None) -> xr.DataArray | None:
+    def fetch_bag(
+        self,
+        survey_id: str,
+        download_url: str | list[str] | None = None,
+        vdatum_release: str | None = None,
+    ) -> xr.DataArray | None:
         """
         Fetches and reads a BAG file for a given Survey ID.
         Auto-discovers URL if not provided. Supports multiple BAG files for a single survey.
+        Elevations are NAVD88 under `vdatum_release` (default: the current VDatum release).
         """
         if not download_url:
             download_url = BAGDiscovery.find_bag_by_survey_id(survey_id)
@@ -1465,11 +1497,11 @@ class BAGProvider(Provider):
             zarr_path = zarr_dir / local_path.name.replace(".bag", "_navd88_v2.zarr")
 
             if zarr_path.exists():
-                da = self._read_bag(local_path)
+                da = self._read_bag(local_path, vdatum_release)
             else:
                 downloaded_path = self._ensure_downloaded(url)
                 if downloaded_path is not None:
-                    da = self._read_bag(downloaded_path)
+                    da = self._read_bag(downloaded_path, vdatum_release)
                 else:
                     continue
 
@@ -1555,10 +1587,39 @@ class BAGProvider(Provider):
 
         return local_path
 
-    def _read_bag(self, local_path: Path) -> xr.DataArray | None:
+    def key_vintages(
+        self,
+        bbox: tuple[float, float, float, float],
+        pin: dict[str, dict[str, str]] | None = None,
+    ) -> dict[str, dict[str, str]]:
+        """Every cached BAG carries a VDatum offset, so the VDatum release is part of the key."""
+        return {"vdatum": vdatum_mod.vintage(vdatum_mod.pinned_release(pin))}
+
+    def _read_bag(self, local_path: Path, vdatum_release: str | None = None) -> xr.DataArray | None:
         """wrapper to call standalone cached function."""
         # Use standalone function to leverage python LRU cache safely outside class methods.
-        return cast("xr.DataArray | None", _read_bag_cached(local_path))
+        da = cast("xr.DataArray | None", _read_bag_cached(local_path))
+        return None if da is None else at_vdatum_release(da, vdatum_release)
+
+
+def at_vdatum_release(da: xr.DataArray, release: str | None = None) -> xr.DataArray:
+    """`da` with its baked-in VDatum offset moved to `release` (default: the current release).
+
+    A Zarr built under another release is shifted by the difference of the two offsets at
+    the recorded point, which is exact for the one-scalar-per-BAG correction. A Zarr without
+    release attributes (built before release tracking) is returned unchanged.
+    """
+    correction = vdatum_mod.reoffset(dict(da.attrs), release)
+    if correction is None:
+        return da
+    delta, new_attrs = correction
+    logger.info(
+        f"VDatum release {da.attrs.get('vdatum_release')} -> {new_attrs['vdatum_release']}: "
+        f"shifting {da.attrs.get('survey_source', da.name)} by {delta:+.4f} m"
+    )
+    shifted = da + delta
+    shifted.attrs = {**da.attrs, **new_attrs}
+    return cast(xr.DataArray, shifted)
 
 
 # Register the provider
