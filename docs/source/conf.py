@@ -2,13 +2,17 @@
 
 import os
 import sys
+import tomllib
+from pathlib import Path
 
 sys.path.insert(0, os.path.abspath("../../src"))
 
 project = "topobathykit"
 copyright = "2026, Long Horizon Observatory"
 author = "Daniel Fry"
-release = "0.3.0"
+# Read from pyproject.toml so the docs never lag a release bump.
+with open(Path(__file__).resolve().parents[2] / "pyproject.toml", "rb") as _f:
+    release = tomllib.load(_f)["project"]["version"]
 
 extensions = [
     "sphinx.ext.autodoc",

@@ -31,6 +31,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, 
 from fastapi.responses import FileResponse, RedirectResponse, Response
 from starlette.background import BackgroundTask
 
+from topobathykit import __version__
 from topobathykit import config as topobathykit_config
 from topobathykit.config import get_cache_root
 from topobathykit.policy.loader import hash_policy, load_policy, load_policy_from_str
@@ -333,7 +334,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 app = FastAPI(
     title="BathyServe",
     description="Microservice for Hybrid Bathymetry (GEBCO 2025 + BlueTopo)",
-    version="0.2.0",
+    version=__version__,
     lifespan=lifespan,
 )
 

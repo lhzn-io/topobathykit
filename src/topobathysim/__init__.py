@@ -24,7 +24,7 @@ warnings.warn(
 import topobathykit as _topobathykit  # noqa: E402
 from topobathykit import *  # noqa: E402, F403
 
-__version__ = getattr(_topobathykit, "__version__", None)
+__version__ = _topobathykit.__version__
 
 _OLD, _NEW = "topobathysim.", "topobathykit."
 
