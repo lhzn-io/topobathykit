@@ -266,6 +266,9 @@ class GMRTProvider(Provider):
         }
         ds.attrs["vertical_datum"] = "MSL"
         ds.attrs["gmrt_version"] = version
+        # Recorded in the product's vintage set. Not part of the cell cache key: learning the
+        # version needs a GridServer request, too slow for every cache lookup.
+        ds.attrs["source_vintages"] = {"gmrt": {"version": str(version), "layer": str(layer)}}
         logger.debug(f"GMRT {layer}: {valid.mean():.1%} valid, {meta['meters_per_node']:g} m/node")
         return cast(xr.Dataset, ds)
 

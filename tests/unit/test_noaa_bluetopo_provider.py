@@ -136,7 +136,9 @@ def test_fetch_layer_reprojects_mixed_crs_tiles(tmp_path: Path) -> None:
     # Return different CRSs for the two tile loads.
     call_order: dict[str, Any] = {"i": 0}
 
-    def _load_side_effect(_: str, __: tuple[float, float, float, float]) -> xr.Dataset:
+    def _load_side_effect(
+        _: str, __: tuple[float, float, float, float], vintage: str | None = None
+    ) -> xr.Dataset:
         call_order["i"] += 1
         return ds_4326 if call_order["i"] == 1 else ds_3857
 
@@ -212,7 +214,9 @@ def test_fetch_layer_reports_partial_result(tmp_path: Path) -> None:
     provider = _new_provider(tmp_path)
     ds_ok = _make_tile_dataset(-72.0, -71.9, 41.0, 41.1, "EPSG:4326", value=-4.0, src_id=1)
 
-    def _load(tile_id: str, _bbox: tuple[float, float, float, float]) -> xr.Dataset:
+    def _load(
+        tile_id: str, _bbox: tuple[float, float, float, float], vintage: str | None = None
+    ) -> xr.Dataset:
         if tile_id == "TILE_BAD":
             raise ProviderFetchError("VDatum read timeout")
         return ds_ok
@@ -250,7 +254,8 @@ def test_load_tile_keeps_navd88_elevations_without_vdatum(tmp_path: Path) -> Non
     provider = _new_provider(tmp_path)
 
     with (
-        patch.object(provider, "_resolve_tile_url", return_value="https://example.invalid/tile.tif"),
+        patch.object(provider, "latest_vintage", return_value="20261116-5dd5daf4"),
+        patch.object(provider, "_vintage_source", return_value=tmp_path / "tile.tiff"),
         patch.object(rioxarray, "open_rasterio", return_value=_three_band_tile()),
         patch.object(
             provider.vdatum,
@@ -264,6 +269,7 @@ def test_load_tile_keeps_navd88_elevations_without_vdatum(tmp_path: Path) -> Non
     assert np.allclose(ds["elevation"].values, -5.0)
     assert ds.attrs.get("vertical_datum") == "NAVD88"
     assert "vdatum_offset" not in ds.attrs
+    assert ds.attrs.get("bluetopo_vintage") == "20261116-5dd5daf4"
 
 
 # ---------------------------------------------------------------------------
@@ -287,7 +293,9 @@ def _fetch_two_contributors(provider: NoaaBlueTopoProvider, filter_opts: dict[st
         patch.object(provider, "resolve_tiles_in_bbox", return_value=["TILE_1"]),
         patch.object(provider, "load_tile_as_da", return_value=_gmrt_and_survey_tile()),
         patch.object(
-            provider, "_resolve_from_sidecar_rat", side_effect=lambda _tid, pval: _CONTRIBUTORS[pval]
+            provider,
+            "_resolve_from_sidecar_rat",
+            side_effect=lambda _tid, pval, vintage=None: _CONTRIBUTORS[pval],
         ),
     ):
         result = provider.fetch_layer(bbox=(-72.0, 41.0, -71.9, 41.1), crs="EPSG:4326", filter=filter_opts)

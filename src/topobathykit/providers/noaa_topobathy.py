@@ -16,6 +16,7 @@ import xarray as xr
 from rioxarray.exceptions import NoDataInBounds, OneDimensionalRaster
 from shapely.geometry import box
 
+from .. import vdatum as vdatum_mod
 from ..config import get_cache_root
 from ..runtime import should_consolidate
 from ..vdatum import VDatumNoDataError, VDatumResolver
@@ -226,6 +227,10 @@ class NoaaTopobathyProvider(Provider):
         logger.info(f"Topobathy fetch: Found {len(pids)} overlapping projects. Processing...")
 
         provenance_dict: dict[int, dict[str, str]] = {}
+        # VDatum releases of the ellipsoid-referenced tiles used, for the vintage set.
+        vdatum_release = vdatum_mod.pinned_release(kwargs.get("pin"))
+        vdatum_used: list[dict[str, str]] = []
+        project_vdatum: dict[str, set[str]] = {}
         # Tiles or projects lost to errors (as opposed to no coverage). The runtime
         # refuses to cache a cell when this is non-zero, so the loss is retried.
         fetch_errors: list[str] = []
@@ -255,9 +260,15 @@ class NoaaTopobathyProvider(Provider):
                 for t in tiles:
                     try:
                         # Optimization: Pass bbox to fetch_tile to enable "Clip-then-Cache"
-                        da_fetched = self.fetch_tile(t, bbox=bbox, project_id=pid, raise_errors=True)
+                        da_fetched = self.fetch_tile(
+                            t, bbox=bbox, project_id=pid, raise_errors=True, vdatum_release=vdatum_release
+                        )
                         if da_fetched is None:
                             continue
+                        tile_vdatum = vdatum_mod.vintage_of(dict(da_fetched.attrs))
+                        if tile_vdatum:
+                            vdatum_used.append(tile_vdatum)
+                            project_vdatum.setdefault(pid, set()).add(tile_vdatum["release"])
 
                         da_fetched = self._sanitize_nodata_values(da_fetched)
 
@@ -360,6 +371,8 @@ class NoaaTopobathyProvider(Provider):
                     "provider": "noaa_topobathy",
                     "resolution": res_str,
                 }
+                if pid in project_vdatum:
+                    provenance_dict[project_uid]["vdatum_release"] = ",".join(sorted(project_vdatum[pid]))
 
                 p_merged.name = "elevation"
                 p_source = xr.where(p_merged.notnull(), project_uid, 0).astype(np.uint32)
@@ -423,6 +436,9 @@ class NoaaTopobathyProvider(Provider):
 
         final_ds.attrs["provenance_dict"] = provenance_dict
         final_ds.attrs["fetch_errors"] = len(fetch_errors)
+        vdatum_entry = vdatum_mod.combine_vintages(vdatum_used)
+        if vdatum_entry:
+            final_ds.attrs["source_vintages"] = {"vdatum": vdatum_entry}
         logger.debug(f"NOAA Topobathy Return -> CRS: {final_ds.rio.crs}")
         return cast(xr.Dataset, final_ds)
 
@@ -1327,7 +1343,34 @@ class NoaaTopobathyProvider(Provider):
         # (and with it the tile merge order) would otherwise change between runs.
         return sorted(set(results))
 
+    def key_vintages(
+        self,
+        bbox: tuple[float, float, float, float],
+        pin: dict[str, dict[str, str]] | None = None,
+    ) -> dict[str, dict[str, str]]:
+        """Ellipsoid-referenced projects carry a VDatum offset, so the release is part of the key."""
+        return {"vdatum": vdatum_mod.vintage(vdatum_mod.pinned_release(pin))}
+
     def fetch_tile(
+        self,
+        tile_filename: str,
+        bbox: tuple[float, float, float, float] | None = None,
+        project_id: str | None = None,
+        raise_errors: bool = False,
+        vdatum_release: str | None = None,
+    ) -> xr.DataArray | None:
+        """`_fetch_tile_cached`, with a baked-in VDatum offset moved to `vdatum_release`
+        (default: the current release; see `ncei_bag.at_vdatum_release`)."""
+        da = self._fetch_tile_cached(
+            tile_filename, bbox=bbox, project_id=project_id, raise_errors=raise_errors
+        )
+        if da is None:
+            return None
+        from .ncei_bag import at_vdatum_release
+
+        return at_vdatum_release(da, vdatum_release)
+
+    def _fetch_tile_cached(
         self,
         tile_filename: str,
         bbox: tuple[float, float, float, float] | None = None,
@@ -1558,14 +1601,21 @@ class NoaaTopobathyProvider(Provider):
                                 t = Transformer.from_crs(crs, "EPSG:4326", always_xy=True)
                                 lon, lat = t.transform(cx, cy)
 
-                                offset = self.vdatum.get_robust_ellipsoid_to_navd88_offset(lat, lon)
+                                release = vdatum_mod.current_release()
+                                offset = self.vdatum.get_robust_ellipsoid_to_navd88_offset(
+                                    lat, lon, release=release
+                                )
                                 logger.info(f"Applying VDatum Offset {offset:.3f}m to {local_filename}")
                                 da_raw = da_raw + offset
 
                                 # Update Attributes post-correction
                                 da_raw.attrs["vertical_datum"] = "NAVD88"
                                 da_raw.attrs["correction_method"] = "VDatum Geoid18"
-                                da_raw.attrs["vdatum_offset"] = offset
+                                da_raw.attrs.update(
+                                    vdatum_mod.applied_offset_attrs(
+                                        "ellipsoid_navd88", offset, lat, lon, release
+                                    )
+                                )
                         except VDatumNoDataError as e:
                             logger.warning(
                                 f"VDatum has no coverage for {local_filename}: {e}. "

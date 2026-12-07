@@ -6,12 +6,12 @@ bathymetry from modern surveys. It handles S3 access, tile resolution via RAT, a
 """
 
 import contextlib
-import json
 import logging
+import os
+import time
 from pathlib import Path
 from typing import Any, ClassVar, cast
 
-import fsspec
 import geopandas as gpd
 import requests  # type: ignore
 import rioxarray
@@ -24,6 +24,7 @@ from ..config import get_cache_root
 from ..quality import QualityClass
 from ..runtime import should_consolidate
 from ..vdatum import VDatumResolver
+from ..vintages import VintagePinError, VintageUnavailableError
 from .base import (
     Provider,
     ProviderFetchError,
@@ -37,9 +38,20 @@ from .base import (
     sanitize_elevation_nodata,
     source_uid,
 )
+from .bluetopo_archive import BlueTopoArchive, TileIssue, is_legacy, read_scheme
 from .registry import registry
 
 logger = logging.getLogger(__name__)
+
+# Tile scheme check interval, and the retry interval after a failed check.
+SCHEME_REFRESH_S = 24 * 3600.0
+SCHEME_RETRY_S = 3600.0
+
+
+def _scheme_refresh_enabled() -> bool:
+    """TOPOBATHY_BLUETOPO_SCHEME_REFRESH=0 keeps to the schemes on disk (offline use, tests)."""
+    return os.environ.get("TOPOBATHY_BLUETOPO_SCHEME_REFRESH", "1").lower() not in ("0", "false", "no")
+
 
 # BlueTopo fills the outer shelf with NOAA's resampled copy of GMRT, named like
 # GMRT_61m_US3MA1AD. A policy that also has a gmrt step would fuse GMRT twice.
@@ -62,21 +74,12 @@ class NoaaBlueTopoProvider(Provider):
     BUCKET_BASE = "noaa-ocs-nationalbathymetry-pds/BlueTopo"  # Bucket path for s3fs
     S3_URI_BASE = "s3://noaa-ocs-nationalbathymetry-pds/BlueTopo"
 
-    # Official Tile Scheme URL (Fallback)
-    TILE_SCHEME_URL = (
-        "https://noaa-ocs-nationalbathymetry-pds.s3.amazonaws.com/"
-        "BlueTopo/_BlueTopo_Tile_Scheme/BlueTopo_Tile_Scheme_20260206_112953.gpkg"
-    )
-
-    # Persistent cache mapping tile_id -> resolved HTTPS URL.
-    # Format: {"BA04XA": "https://noaa-ocs-nationalbathymetry-pds.s3.../BA04XA_20240101.tiff", ...}
-    # Stored in: <cache root>/noaa_bluetopo/tile_url_cache.json
-    #
-    # BlueTopo tile filenames include a date stamp so their S3 keys change when the NOAA
-    # team republishes a tile with updated bathymetry.  Invalidate this cache to pick up
-    # renamed/republished tile assets:
-    #   manage_discovery_cache.py --invalidate noaa_bluetopo
-    TILE_URL_CACHE_PATH = get_cache_root() / "noaa_bluetopo" / "tile_url_cache.json"
+    # Tile vintages: every tile scheme and every issued GeoTIFF is kept (bluetopo_archive).
+    # A tile's latest vintage is the one in the newest scheme; NOAA re-issues are picked up
+    # by a daily scheme check. Zarr caches are named <tile>@<vintage>_navd88_v3.zarr. The
+    # pre-vintage tile_url_cache.json is no longer read: the scheme's GeoTIFF_Link is
+    # authoritative.
+    ZARR_SUFFIX: ClassVar[str] = "_navd88_v3.zarr"
 
     _singleton: ClassVar["NoaaBlueTopoProvider | None"] = None
     _initialized: bool
@@ -107,8 +110,13 @@ class NoaaBlueTopoProvider(Provider):
         self.cache_dir = base_cache / "noaa_bluetopo"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         (self.cache_dir / "zarr").mkdir(exist_ok=True)  # Create Zarr subdir
+        # Pre-vintage single scheme file; moved into schemes/ on first load.
         self.scheme_path = self.cache_dir / "BlueTopo_Tile_Scheme.gpkg"
+        self.archive = BlueTopoArchive(self.cache_dir)
         self._gdf = None
+        self._issues: dict[str, TileIssue] = {}
+        self._scheme_loaded: Path | None = None
+        self._scheme_next_check = 0.0
         self._initialized = True
 
     def _validate_geotransform(self, ds: xr.Dataset | xr.DataArray, label: str = "") -> tuple[bool, str]:
@@ -519,11 +527,23 @@ class NoaaBlueTopoProvider(Provider):
         # Tiles lost to errors (as opposed to no coverage). The runtime refuses to
         # cache a cell when this is non-zero, so the loss is retried.
         fetch_errors: list[str] = []
+        # Vintages: the pinned ones when the request names a vintage set, else the latest.
+        pin = kwargs.get("pin")
+        pinned: dict[str, str] | None = None if pin is None else dict(pin.get("noaa_bluetopo", {}))
+        used_vintages: dict[str, str] = {}
+        if pinned is not None:
+            # Checked before any tile loads: a pin that misses a tile with data fails whole.
+            uncovered = [t for t in tile_ids if t not in pinned and self.latest_vintage(t) is not None]
+            if uncovered:
+                raise VintagePinError(f"Vintage set names no BlueTopo vintage for tiles {sorted(uncovered)}")
         for tid in tile_ids:
-            # Pass the query bbox to maximize efficiency if underlying method supports it
-            # defaulting to full tile load via existing method
+            vintage = None
+            if pinned is not None:
+                vintage = pinned.get(tid)
+                if vintage is None:
+                    continue
             try:
-                ds = self.load_tile_as_da(tid, bbox)
+                ds = self.load_tile_as_da(tid, bbox, vintage=vintage)
             except ProviderFetchError as e:
                 logger.warning(f"BlueTopo tile {tid} failed: {e}")
                 fetch_errors.append(f"{tid}: {e}")
@@ -537,6 +557,9 @@ class NoaaBlueTopoProvider(Provider):
             if ds is not None:
                 import numpy as np
 
+                tile_vintage = str(ds.attrs.get("bluetopo_vintage") or vintage or "")
+                if tile_vintage:
+                    used_vintages[tid] = tile_vintage
                 da_elev = sanitize_elevation_nodata(ds["elevation"], abs_valid_limit=100000.0)
 
                 if "source_id" in ds:
@@ -549,7 +572,9 @@ class NoaaBlueTopoProvider(Provider):
                             continue
 
                         pval_int = int(pval)
-                        survey_id = self._resolve_from_sidecar_rat(tid, pval_int)
+                        survey_id = self._resolve_from_sidecar_rat(
+                            tid, pval_int, vintage=tile_vintage or None
+                        )
                         # fallback
                         if not survey_id:
                             mid_lat = (south + north) / 2
@@ -906,6 +931,8 @@ class NoaaBlueTopoProvider(Provider):
         merged["elevation"].name = "elevation"
         merged.attrs["provenance_dict"] = provenance_dict
         merged.attrs["fetch_errors"] = len(fetch_errors)
+        if used_vintages:
+            merged.attrs["source_vintages"] = {"noaa_bluetopo": dict(sorted(used_vintages.items()))}
         logger.debug("Found BlueTopo Coverage")
 
         from typing import cast
@@ -926,75 +953,100 @@ class NoaaBlueTopoProvider(Provider):
             "url": "https://nauticalcharts.noaa.gov/data/bluetopo.html",
         }
 
-    def _resolve_scheme_url(self) -> str:
-        """
-        Resolves the latest BlueTopo Tile Scheme GPKG URL from S3.
-        """
-        try:
-            fs = fsspec.filesystem("s3", anon=True)
-            pattern = f"{self.BUCKET_BASE}/_BlueTopo_Tile_Scheme/*.gpkg"
-            files = fs.glob(pattern)
-
-            if not files:
-                logger.warning("No BlueTopo scheme files found via S3 glob.")
-                return self.TILE_SCHEME_URL
-
-            # Sort by name (timestamps are in filename)
-            latest = sorted(files)[-1]
-            filename = Path(latest).name
-
-            logger.info(f"Resolved latest BlueTopo Scheme: {filename}")
-
-            # Construct HTTPS URL
-            return (
-                "https://noaa-ocs-nationalbathymetry-pds.s3.amazonaws.com/"
-                f"BlueTopo/_BlueTopo_Tile_Scheme/{filename}"
-            )
-        except Exception as e:
-            logger.warning(f"Failed to resolve dynamic scheme URL: {e}")
-            return self.TILE_SCHEME_URL
-
     def _ensure_scheme_loaded(self) -> None:
+        """Load the newest tile scheme, checking NOAA for a newer one at most once a day.
+
+        Every scheme downloaded is kept under ``schemes/``; the newest one names each tile's
+        latest vintage. A failed check keeps the newest local scheme and retries in an hour.
         """
-        Downloads and loads the Tile Scheme GPKG if not already loaded.
-        """
-        if self._gdf is not None:
+        now = time.monotonic()
+        if self._gdf is not None and now < self._scheme_next_check:
             return
 
-        from filelock import FileLock
-
-        lock_path = self.scheme_path.with_suffix(".lock")
-
-        with FileLock(lock_path):
-            # Re-check inside lock: another thread may have loaded _gdf while we waited.
-            if self._gdf is not None:
+        lock_path = self.cache_dir / "schemes.lock"
+        with FileLock(str(lock_path)):
+            # Re-check inside lock: another thread may have loaded the scheme while we waited.
+            if self._gdf is not None and now < self._scheme_next_check:
                 return
 
-            if not self.scheme_path.exists():
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            self.archive.adopt_legacy_scheme(self.scheme_path)
+
+            checked = True
+            if _scheme_refresh_enabled():
                 try:
-                    # Ensure directory exists (it might have been cleared runtime)
-                    self.cache_dir.mkdir(parents=True, exist_ok=True)
-
-                    # Dynamic Resolution
-                    download_url = self._resolve_scheme_url()
-
-                    logger.info(f"Downloading BlueTopo Tile Scheme to {self.scheme_path}...")
-                    response = requests.get(download_url, stream=True)
-                    response.raise_for_status()
-                    with open(self.scheme_path, "wb") as f:
-                        for chunk in response.iter_content(chunk_size=8192):
-                            f.write(chunk)
+                    self.archive.refresh_scheme()
                 except Exception as e:
-                    logger.warning(f"Failed to download BlueTopo Tile Scheme: {e}")
-                    return
+                    logger.warning(f"BlueTopo tile scheme check failed: {e}")
+                    checked = False
 
-            try:
-                self._gdf = gpd.read_file(self.scheme_path)
-                if self._gdf is not None and hasattr(self._gdf, "sindex"):
-                    _ = self._gdf.sindex
-            except Exception as e:
-                logger.error(f"Failed to load Tile Scheme GPKG: {e}")
-                self._gdf = None
+            schemes = self.archive.local_schemes()
+            if not schemes:
+                logger.warning("No BlueTopo tile scheme on disk")
+                self._scheme_next_check = now + SCHEME_RETRY_S
+                return
+
+            latest = schemes[-1]
+            if latest != self._scheme_loaded or self._gdf is None:
+                try:
+                    gdf = gpd.read_file(latest)
+                    if gdf is not None and hasattr(gdf, "sindex"):
+                        _ = gdf.sindex
+                    issues = read_scheme(latest)
+                except Exception as e:
+                    logger.error(f"Failed to load Tile Scheme GPKG {latest}: {e}")
+                    self._scheme_next_check = now + SCHEME_RETRY_S
+                    return
+                if self._scheme_loaded is not None:
+                    logger.info(f"BlueTopo tile scheme {self._scheme_loaded.stem} -> {latest.stem}")
+                self._gdf = gdf
+                self._issues = issues
+                self._scheme_loaded = latest
+            self._scheme_next_check = now + (SCHEME_REFRESH_S if checked else SCHEME_RETRY_S)
+
+    @property
+    def scheme_name(self) -> str | None:
+        """Name of the tile scheme in use (its timestamp names when NOAA published it)."""
+        self._ensure_scheme_loaded()
+        return None if self._scheme_loaded is None else self._scheme_loaded.stem
+
+    def latest_issue(self, tile_id: str) -> TileIssue | None:
+        """The tile's row in the newest scheme."""
+        self._ensure_scheme_loaded()
+        return self._issues.get(tile_id)
+
+    def latest_vintage(self, tile_id: str) -> str | None:
+        """The tile's vintage in the newest scheme; None if NOAA publishes no GeoTIFF for it."""
+        issue = self.latest_issue(tile_id)
+        return None if issue is None else issue.vintage
+
+    def key_vintages(
+        self,
+        bbox: tuple[float, float, float, float],
+        pin: dict[str, dict[str, str]] | None = None,
+    ) -> dict[str, dict[str, str]]:
+        """Vintages of the tiles under `bbox`: the pinned ones, else the latest.
+
+        Tiles with no GeoTIFF are left out, as `fetch_layer` skips them. Under a pin, a
+        tile with data that the pin does not name raises `VintagePinError`.
+        """
+        tiles = self.resolve_tiles_in_bbox(*bbox)
+        pinned = None if pin is None else pin.get("noaa_bluetopo", {})
+        chosen: dict[str, str] = {}
+        missing: list[str] = []
+        for tid in tiles:
+            if pinned is not None:
+                if tid in pinned:
+                    chosen[tid] = pinned[tid]
+                elif self.latest_vintage(tid) is not None:
+                    missing.append(tid)
+                continue
+            vintage = self.latest_vintage(tid)
+            if vintage is not None:
+                chosen[tid] = vintage
+        if missing:
+            raise VintagePinError(f"Vintage set names no BlueTopo vintage for tiles {sorted(missing)}")
+        return {"noaa_bluetopo": chosen} if chosen else {}
 
     def resolve_tile_id(self, lat: float, lon: float) -> str | None:
         """
@@ -1071,117 +1123,53 @@ class NoaaBlueTopoProvider(Provider):
         # (and with it the tile merge order) would otherwise change between runs.
         return sorted(set(results))
 
-    def _get_tile_url_from_cache(self, tile_id: str) -> str | None:
-        """Read tile_id→url from disk cache. No lock needed on read."""
-        if not self.TILE_URL_CACHE_PATH.exists():
-            return None
-        try:
-            with open(self.TILE_URL_CACHE_PATH) as f:
-                data = json.load(f)
-            result = data.get(tile_id)
-            return str(result) if isinstance(result, str) else None
-        except Exception:
-            return None
-
-    def _update_tile_url_cache(self, tile_id: str, url: str) -> None:
-        """Write tile_id→url to disk cache atomically with FileLock."""
-        try:
-            self.TILE_URL_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-            lock_path = self.TILE_URL_CACHE_PATH.with_suffix(".json.lock")
-            with FileLock(lock_path):
-                data: dict[str, str] = {}
-                if self.TILE_URL_CACHE_PATH.exists():
-                    try:
-                        with open(self.TILE_URL_CACHE_PATH) as f:
-                            data = json.load(f)
-                    except json.JSONDecodeError:
-                        data = {}
-                if data.get(tile_id) == url:
-                    return
-                data[tile_id] = url
-                with open(self.TILE_URL_CACHE_PATH, "w") as f:
-                    json.dump(data, f, indent=2, sort_keys=True)
-                    f.write("\n")
-        except Exception as e:
-            logger.warning(f"Failed to update BlueTopo tile URL cache: {e}")
-
-    def _invalidate_tile_url_cache(self, tile_id: str) -> None:
-        """Removes a corrupt or stale URL from the cache."""
-        try:
-            import json
-
-            from filelock import FileLock
-
-            if not self.TILE_URL_CACHE_PATH.exists():
-                return
-            lock_path = self.TILE_URL_CACHE_PATH.with_suffix(".json.lock")
-            with FileLock(str(lock_path)):
-                with open(self.TILE_URL_CACHE_PATH) as f:
-                    data = json.load(f)
-                if tile_id in data:
-                    del data[tile_id]
-                    with open(self.TILE_URL_CACHE_PATH, "w") as f:
-                        json.dump(data, f)
-        except Exception:
-            pass
-
     def _resolve_tile_url(self, tile_id: str) -> str | None:
+        """HTTPS URL of the tile's latest GeoTIFF, from the newest tile scheme.
+
+        Used by the point lookups (`fetch_elevation`, `get_source_survey_id`), which stream
+        a few pixels. Grids go through `load_tile_as_da`, which reads the archived vintage.
         """
-        Resolves the HTTPS URL for a given tile ID by checking S3.
-        Results are persisted to disk so subsequent calls avoid S3 glob lookups.
+        issue = self.latest_issue(tile_id)
+        return None if issue is None else issue.geotiff_link
+
+    def _tile_issue(self, tile_id: str, vintage: str) -> TileIssue | None:
+        """The scheme row that issued `vintage` of the tile: the newest scheme's, else an older one."""
+        latest = self.latest_issue(tile_id)
+        if latest is not None and latest.vintage == vintage:
+            return latest
+        return self.archive.find_issue(tile_id, vintage)
+
+    def _only_copy(self, tile_id: str, vintage: str) -> bool:
+        """True when a vintage's Zarr cannot be rebuilt: no archived GeoTIFF and none upstream."""
+        if self.archive.geotiff_path(tile_id, vintage) is not None:
+            return False
+        return is_legacy(vintage) or vintage != self.latest_vintage(tile_id)
+
+    def _zarr_path(self, tile_id: str, vintage: str) -> Path:
+        return self.cache_dir / "zarr" / f"{tile_id}@{vintage}{self.ZARR_SUFFIX}"
+
+    def _vintage_source(self, tile_id: str, vintage: str) -> Path:
+        """Local raw GeoTIFF of a tile vintage, archiving it from NOAA if it is still published.
+
+        Raises `VintageUnavailableError` for a vintage that is neither archived here nor
+        still in NOAA's bucket (superseded before archiving began, or a legacy label).
         """
-        # 1. Check disk cache (tile filenames include a date stamp, so S3 glob is needed
-        #    on first access; thereafter the URL is stable until the tile scheme is refreshed)
-        cached_url = self._get_tile_url_from_cache(tile_id)
-        if cached_url:
-            logger.debug(f"BlueTopo tile URL cache hit: {tile_id}")
-            return cached_url
-
-        from filelock import FileLock
-
-        lock_path = self.cache_dir / f"url_resolve_{tile_id}.lock"
-
-        with FileLock(str(lock_path)):
-            # Double-check cache inside lock
-            cached_url = self._get_tile_url_from_cache(tile_id)
-            if cached_url:
-                logger.debug(f"BlueTopo tile URL cache hit (post-lock): {tile_id}")
-                return cached_url
-
-            logger.debug(f"BlueTopo tile URL cache miss: {tile_id} — resolving via S3 glob")
-            try:
-                fs = fsspec.filesystem("s3", anon=True)
-                search_pattern = f"{self.BUCKET_BASE}/{tile_id}/*.tiff"
-                files = fs.glob(search_pattern)
-
-                if not files:
-                    logger.warning(f"BlueTopo: No files found in S3 for pattern: {search_pattern}")
-                    return None
-
-                source_path = files[0]
-                # source_path example:
-                # "noaa-ocs-nationalbathymetry-pds/BlueTopo/TileX/BlueTopo_TileX_2024.tiff"
-
-                # Construct HTTPS URL
-                # BUCKET_BASE = "noaa-ocs-nationalbathymetry-pds/BlueTopo"
-                # We want: https://noaa-ocs-nationalbathymetry-pds.s3.amazonaws.com/BlueTopo/TileX/BlueTopo_TileX_2024.tiff
-
-                # Split bucket from key
-                parts = source_path.split("/", 1)
-                if len(parts) < 2:
-                    return None
-                key = parts[1]
-
-                url = f"https://noaa-ocs-nationalbathymetry-pds.s3.amazonaws.com/{key}"
-
-                # 2. Persist to disk for future calls
-                self._update_tile_url_cache(tile_id, url)
-                logger.debug(f"BlueTopo tile URL cache created: {tile_id} -> {url}")
-                return url
-
-            except Exception as e:
-                logger.error(f"BlueTopo URL Resolve Error: {e}")
-                return None
+        local = self.archive.geotiff_path(tile_id, vintage)
+        if local is not None:
+            return local
+        if is_legacy(vintage):
+            raise VintageUnavailableError(
+                f"BlueTopo {tile_id}@{vintage} exists only as a legacy Zarr, which is missing"
+            )
+        issue = self._tile_issue(tile_id, vintage)
+        if issue is None:
+            raise VintageUnavailableError(f"BlueTopo {tile_id}@{vintage} is in no tile scheme on this host")
+        latest = self.latest_issue(tile_id)
+        if latest is None or latest.vintage != vintage:
+            raise VintageUnavailableError(
+                f"BlueTopo {tile_id}@{vintage} was superseded upstream before it was archived here"
+            )
+        return self.archive.ensure_archived(issue)
 
     def fetch_elevation(self, lat: float, lon: float) -> float | None:
         """
@@ -1255,19 +1243,30 @@ class NoaaBlueTopoProvider(Provider):
             return QualityClass.DIRECT
         return QualityClass.UNKNOWN
 
-    def load_tile_as_da(self, tile_id: str, bbox: tuple[float, float, float, float]) -> "xr.Dataset | None":
+    def load_tile_as_da(
+        self,
+        tile_id: str,
+        bbox: tuple[float, float, float, float],
+        vintage: str | None = None,
+    ) -> "xr.Dataset | None":
         """
-        Loads the cached tile and clips to bbox (west, south, east, north).
-        Uses Streaming Access (VSICURL) to avoid full download.
-        Applies caching to Zarr format for faster subsequent reads.
-        Validates geotransform preservation through the caching pipeline.
+        Loads one vintage of a tile (default: the latest) as a Dataset of elevation and
+        source_id, cached as ``zarr/<tile>@<vintage>_navd88_v3.zarr``.
+
+        A cache miss reads the archived raw GeoTIFF, archiving it from NOAA first (SHA-256
+        checked against the scheme). The result carries ``bluetopo_tile`` and
+        ``bluetopo_vintage`` attributes. Returns None when NOAA publishes no GeoTIFF for the
+        tile. Validates geotransform preservation through the caching pipeline.
         """
+        if vintage is None:
+            vintage = self.latest_vintage(tile_id)
+            if vintage is None:
+                return None
+
         # 1. Check Zarr Cache First (Fastest)
-        # _navd88 distinguishes it from raw caches; _v2 retires tiles cached with the old
-        # MLLW shift (see the VDatum note below).
-        zarr_name = f"{tile_id}_navd88_v2.zarr"
-        zarr_dir = self.cache_dir / "zarr"
-        zarr_path = zarr_dir / zarr_name
+        # _navd88 distinguishes it from raw caches; _v3 names the vintage in the key.
+        zarr_path = self._zarr_path(tile_id, vintage)
+        zarr_name = zarr_path.name
 
         if zarr_path.exists():
             try:
@@ -1290,53 +1289,48 @@ class NoaaBlueTopoProvider(Provider):
 
                 if not (is_valid_elev and is_valid_src):
                     logger.warning(
-                        f"Cached BlueTopo tile {tile_id} failed geotransform validation. "
-                        f"Elevation valid={is_valid_elev}, SourceID valid={is_valid_src}. "
-                        f"Will invalidate and re-fetch."
+                        f"Cached BlueTopo tile {tile_id}@{vintage} failed geotransform validation. "
+                        f"Elevation valid={is_valid_elev}, SourceID valid={is_valid_src}."
                     )
+                    if self._only_copy(tile_id, vintage):
+                        # The only copy of this vintage: never delete it.
+                        raise ProviderFetchError(f"BlueTopo Zarr {zarr_name}, the only copy, is invalid")
                     import shutil
 
                     shutil.rmtree(zarr_path)
-                    # Fall through to re-fetch
+                    # Fall through to rebuild from the archived GeoTIFF
                 else:
-                    if "elevation" in ds:
-                        return ds
+                    ds.attrs.setdefault("bluetopo_tile", tile_id)
+                    ds.attrs.setdefault("bluetopo_vintage", vintage)
                     return ds
 
+            except ProviderFetchError:
+                raise
             except Exception as e:
                 logger.warning(f"Corrupt BlueTopo Zarr cache {zarr_path}: {e}")
+                if self._only_copy(tile_id, vintage):
+                    raise ProviderFetchError(
+                        f"BlueTopo Zarr {zarr_name}, the only copy, is unreadable: {e}"
+                    ) from e
                 import shutil
 
                 if zarr_path.exists():
                     shutil.rmtree(zarr_path)
 
-        # 2. Resolve Remote URL (Cache Miss)
-        http_url = self._resolve_tile_url(tile_id)
-        if not http_url:
-            return None
+        # 2. Archived raw GeoTIFF (Cache Miss)
+        try:
+            source_path = self._vintage_source(tile_id, vintage)
+        except VintageUnavailableError:
+            raise
+        except Exception as e:
+            raise ProviderFetchError(f"Failed to archive BlueTopo tile {tile_id}@{vintage}: {e}") from e
 
-        logger.info(f"Streaming BlueTopo Asset: {http_url}")
+        logger.info(f"Reading BlueTopo {tile_id}@{vintage} from {source_path}")
 
-        # 3. Stream & Cache to Zarr
+        # 3. Read & Cache to Zarr
         da_raw = None
         try:
-            # Open Streaming
-            try:
-                da_raw = cast(xr.DataArray, rioxarray.open_rasterio(http_url, chunks={"x": 2048, "y": 2048}))
-            except Exception as e:
-                if "404" in str(e):
-                    logger.warning(
-                        f"BlueTopo 404 for {http_url}. Invalidating cache and retrying S3 resolution."
-                    )
-                    self._invalidate_tile_url_cache(tile_id)
-                    http_url = self._resolve_tile_url(tile_id)
-                    if not http_url:
-                        raise e
-                    da_raw = cast(
-                        xr.DataArray, rioxarray.open_rasterio(http_url, chunks={"x": 2048, "y": 2048})
-                    )
-                else:
-                    raise e
+            da_raw = cast(xr.DataArray, rioxarray.open_rasterio(source_path, chunks={"x": 2048, "y": 2048}))
 
             # Log original source geotransform
             orig_crs = da_raw.rio.crs
@@ -1391,6 +1385,8 @@ class NoaaBlueTopoProvider(Provider):
             # shift used to be added here, and with the wrong sign, which raised the seabed by
             # 0.2 to 1.6 m around Long Island Sound.
             ds_to_cache.attrs["vertical_datum"] = "NAVD88"
+            ds_to_cache.attrs["bluetopo_tile"] = tile_id
+            ds_to_cache.attrs["bluetopo_vintage"] = vintage
 
             ds_to_cache = self._stash_cache_crs(ds_to_cache)
             ds_to_cache = self._ensure_dataset_spatial_ref(ds_to_cache)
@@ -1461,11 +1457,9 @@ class NoaaBlueTopoProvider(Provider):
         except ProviderFetchError:
             raise
         except Exception as e:
-            logger.error(f"Failed to stream/cache BlueTopo tile {tile_id}: {type(e).__name__}: {e}")
-            if "404" in str(e):
-                return None
+            logger.error(f"Failed to read/cache BlueTopo tile {tile_id}@{vintage}: {type(e).__name__}: {e}")
             raise ProviderFetchError(
-                f"Failed to stream/cache BlueTopo tile {tile_id}: {type(e).__name__}: {e}"
+                f"Failed to read/cache BlueTopo tile {tile_id}@{vintage}: {type(e).__name__}: {e}"
             ) from e
         finally:
             if da_raw is not None:
@@ -1629,14 +1623,37 @@ class NoaaBlueTopoProvider(Provider):
                     return survey_id
         return None
 
-    def _resolve_from_sidecar_rat(self, tile_id: str, pixel_val: int) -> str | None:
+    def _vintage_rat(self, tile_id: str, vintage: str) -> Path | None:
+        """The RAT that belongs to one tile vintage: archived with it, or its dated sidecar."""
+        archived = self.archive.rat_path(tile_id, vintage)
+        if archived is not None:
+            return archived
+        record = self.archive.record(tile_id, vintage) or {}
+        geotiff = record.get("geotiff")
+        if not geotiff and is_legacy(vintage):
+            geotiff = f"BlueTopo_{tile_id}_{vintage.removeprefix('legacy-')}.tiff"
+        if geotiff:
+            sidecar = self.cache_dir / "sidecars" / f"{geotiff}.aux.xml"
+            if sidecar.exists():
+                return sidecar
+        return None
+
+    def _resolve_from_sidecar_rat(
+        self, tile_id: str, pixel_val: int, vintage: str | None = None
+    ) -> str | None:
         """Look up the survey ID for a pixel value via the tile's sidecar RAT file.
 
-        Downloads the `.aux.xml` or `.dbf` RAT linked in the BlueTopo Tile Scheme GPKG and
-        caches it locally under ``sidecars/``.  A ``.failed`` sentinel is written on HTTP
-        errors (typically 404 when the tile scheme's RAT_Link is stale) so the download is
-        not retried on subsequent requests for the same tile.
+        Pixel values index the RAT of the GeoTIFF they came from, so a `vintage` other than
+        the latest uses that vintage's RAT (archived, or its dated sidecar) and returns None
+        when it has none. The latest vintage uses the `.aux.xml` or `.dbf` RAT linked in the
+        newest tile scheme, cached under ``sidecars/``. A ``.failed`` sentinel is written on
+        HTTP errors (typically 404 when the tile scheme's RAT_Link is stale) so the download
+        is not retried on subsequent requests for the same tile.
         """
+        if vintage is not None and vintage != self.latest_vintage(tile_id):
+            rat = self._vintage_rat(tile_id, vintage)
+            return None if rat is None else self._parse_aux_xml_rat(rat, pixel_val)
+
         self._ensure_scheme_loaded()
         if self._gdf is None:
             return None

@@ -3,7 +3,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from topobathykit.vdatum import VDatumNoDataError, VDatumResolver
+from topobathykit.vdatum import VDatumNoDataError, VDatumResolver, clear_memo
 
 
 @pytest.fixture(autouse=True)
@@ -27,8 +27,8 @@ def test_vdatum_valid_response() -> None:
         mock_response.raise_for_status.return_value = None
         mock_get.return_value = mock_response
 
-        # Clear the lru_cache for testing
-        VDatumResolver.get_mllw_to_navd88_offset.cache_clear()
+        # Forget memoized offsets from earlier tests
+        clear_memo()
 
         val = VDatumResolver.get_mllw_to_navd88_offset(43.0, -70.0)
         assert val == 1.5
@@ -42,8 +42,8 @@ def test_vdatum_nodata_response_raises_value_error() -> None:
         mock_response.raise_for_status.return_value = None
         mock_get.return_value = mock_response
 
-        # Clear the lru_cache for testing
-        VDatumResolver.get_mllw_to_navd88_offset.cache_clear()
+        # Forget memoized offsets from earlier tests
+        clear_memo()
 
         with pytest.raises(VDatumNoDataError, match="VDatum API returned NoData value"):
             VDatumResolver.get_mllw_to_navd88_offset(43.0, -70.0)
@@ -57,8 +57,8 @@ def test_vdatum_missing_tz_raises_value_error() -> None:
         mock_response.raise_for_status.return_value = None
         mock_get.return_value = mock_response
 
-        # Clear the lru_cache for testing
-        VDatumResolver.get_mllw_to_navd88_offset.cache_clear()
+        # Forget memoized offsets from earlier tests
+        clear_memo()
 
         with pytest.raises(ValueError, match="VDatum API returned no elevation data"):
             VDatumResolver.get_mllw_to_navd88_offset(43.0, -70.0)
@@ -82,7 +82,7 @@ def test_vdatum_retries_read_timeouts_with_backoff() -> None:
         patch("topobathykit.vdatum.time.sleep") as mock_sleep,
     ):
         mock_get.side_effect = [requests.ReadTimeout("read timed out"), requests.ReadTimeout("again"), _ok()]
-        VDatumResolver.get_mllw_to_navd88_offset.cache_clear()
+        clear_memo()
 
         assert VDatumResolver.get_mllw_to_navd88_offset(43.0, -70.0) == 1.5
 
@@ -102,7 +102,7 @@ def test_vdatum_gives_up_after_bounded_attempts(monkeypatch: pytest.MonkeyPatch)
         patch("topobathykit.vdatum.time.sleep"),
     ):
         mock_get.side_effect = requests.ReadTimeout("read timed out")
-        VDatumResolver.get_mllw_to_navd88_offset.cache_clear()
+        clear_memo()
 
         with pytest.raises(VDatumUnavailableError, match="after 4 attempt"):
             VDatumResolver.get_mllw_to_navd88_offset(43.0, -70.0)
@@ -121,7 +121,7 @@ def test_vdatum_does_not_retry_client_errors() -> None:
         patch("topobathykit.vdatum.requests.Session.get", return_value=response) as mock_get,
         patch("topobathykit.vdatum.time.sleep") as mock_sleep,
     ):
-        VDatumResolver.get_mllw_to_navd88_offset.cache_clear()
+        clear_memo()
 
         with pytest.raises(requests.HTTPError):
             VDatumResolver.get_mllw_to_navd88_offset(43.0, -70.0)
@@ -141,7 +141,7 @@ def test_vdatum_outage_is_not_mistaken_for_no_coverage() -> None:
         patch("topobathykit.vdatum.time.sleep"),
     ):
         mock_get.side_effect = requests.ConnectionError("connection refused")
-        VDatumResolver.get_mllw_to_navd88_offset.cache_clear()
+        clear_memo()
 
         with pytest.raises(VDatumUnavailableError):
             VDatumResolver.get_robust_mllw_to_navd88_offset(43.0, -70.0)
@@ -153,7 +153,7 @@ def test_vdatum_requests_name_the_vertical_frames() -> None:
     """The API's parameters are s_v_frame and t_v_frame; unknown names are ignored silently."""
     with patch("topobathykit.vdatum.requests.Session.get") as mock_get:
         mock_get.return_value = _ok("-0.518")
-        VDatumResolver.get_mllw_to_navd88_offset.cache_clear()
+        clear_memo()
 
         assert VDatumResolver.get_mllw_to_navd88_offset(41.17, -72.10) == -0.518
         params = mock_get.call_args.kwargs["params"]
@@ -170,7 +170,7 @@ def test_vdatum_rejects_a_conversion_between_other_frames() -> None:
         response = _ok("0.518")
         response.json.return_value = {"t_z": "0.518", "s_v_frame": "NAVD88", "t_v_frame": "MLLW"}
         mock_get.return_value = response
-        VDatumResolver.get_mllw_to_navd88_offset.cache_clear()
+        clear_memo()
 
         with pytest.raises(VDatumError, match="not the requested MLLW"):
             VDatumResolver.get_mllw_to_navd88_offset(41.17, -72.10)

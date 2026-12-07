@@ -182,6 +182,7 @@ topobathykit’s canonical output is an `xarray.Dataset`:
 Metadata is attached at the dataset and variable level, including:
 
 - `policy_hash` (stable hash of the YAML policy)
+- `vintage_set` and `source_vintages`: the upstream data versions used (BlueTopo tile vintages, VDatum release, GMRT version). The service also returns the set ID as the `X-Topobathy-Vintage-Set` header; passing it back as `vintage_set` to `/fuse` or `/hydrate` rebuilds from those versions instead of the latest (404 unknown set, 409 set does not cover the request, 410 a named version is not held)
 - provider legend (mapping source IDs to provider names)
 - CRS and vertical reference assumptions
 

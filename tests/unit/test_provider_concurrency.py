@@ -260,9 +260,9 @@ def test_bluetopo_scheme_loaded_only_once_concurrently(tmp_path: Path) -> None:
     provider = NoaaBlueTopoProvider(cache_dir=str(tmp_path))
     provider._gdf = None  # ensure not pre-loaded
 
-    # Create a dummy scheme file so download isn't attempted
-    provider.scheme_path.parent.mkdir(parents=True, exist_ok=True)
-    provider.scheme_path.write_bytes(b"")  # empty placeholder, replaced by mock
+    # A placeholder scheme in the archive; reading it is mocked below.
+    provider.archive.schemes_dir.mkdir(parents=True, exist_ok=True)
+    (provider.archive.schemes_dir / "BlueTopo_Tile_Scheme_20261203_000000.gpkg").write_bytes(b"")
 
     read_count = [0]
     read_lock = threading.Lock()
@@ -280,13 +280,18 @@ def test_bluetopo_scheme_loaded_only_once_concurrently(tmp_path: Path) -> None:
 
     def run_ensure() -> None:
         barrier.wait()
-        with patch.object(gpd, "read_file", side_effect=counting_read_file):
-            provider._ensure_scheme_loaded()
+        provider._ensure_scheme_loaded()
 
     # Reset _gdf before the test threads fire to ensure they all race on a None state
     provider._gdf = None
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    # Patched once, outside the threads: patches entered and exited concurrently can
+    # leave a mock in place for later tests.
+    with (
+        patch.object(gpd, "read_file", side_effect=counting_read_file),
+        patch("topobathykit.providers.noaa_bluetopo.read_scheme", return_value={}),
+        ThreadPoolExecutor(max_workers=8) as pool,
+    ):
         futs = [pool.submit(run_ensure) for _ in range(8)]
         for f in futs:
             f.result()

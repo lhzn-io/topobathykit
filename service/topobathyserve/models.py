@@ -43,6 +43,16 @@ class HydrateRequest(BaseModel):
         ),
     )
     policy_yaml: str | None = Field(None, description="Optional raw YAML config to override default policy")
+
+    vintage_set: str | None = Field(
+        None,
+        description=(
+            "Vintage set ID (from a product's vintage_set attribute or X-Topobathy-Vintage-Set "
+            "header) to rebuild from those upstream data versions instead of the latest. "
+            "Unknown ID: 404. The set does not cover the request: 409. A named vintage is "
+            "not available on this host: 410."
+        ),
+    )
     max_workers: int = Field(
         2, description="Number of workers to use for parallel grid fetching", ge=1, le=16
     )
@@ -74,6 +84,16 @@ class FusionRequest(BaseModel):
         ),
     )
     policy_yaml: str | None = Field(None, description="Raw YAML policy content to use for this request")
+
+    vintage_set: str | None = Field(
+        None,
+        description=(
+            "Vintage set ID (from a product's vintage_set attribute or X-Topobathy-Vintage-Set "
+            "header) to rebuild from those upstream data versions instead of the latest. "
+            "Unknown ID: 404. The set does not cover the request: 409. A named vintage is "
+            "not available on this host: 410."
+        ),
+    )
 
 
 class ElevationResponse(BaseModel):

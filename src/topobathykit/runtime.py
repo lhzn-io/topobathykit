@@ -35,6 +35,7 @@ from topobathykit.policy.loader import (
 )
 from topobathykit.policy.schema import OperatorType
 from topobathykit.providers.base import (
+    Provider,
     ProviderNoDataError,
     align_to_grid,
     choose_resampling,
@@ -44,8 +45,18 @@ from topobathykit.providers.base import (
 )
 from topobathykit.providers.registry import registry
 
+from . import vintages
 from .config import get_cache_root
 from .operators.blend import metric_feather, overwrite
+from .vdatum import VDatumReleaseUnavailableError
+from .vintages import VintagePinError, VintageUnavailableError
+
+# Errors that mean a pinned vintage set cannot be honored. They reach the caller instead of
+# being recorded as a failed step, so a pinned request never returns latest data silently.
+PIN_ERRORS = (VintagePinError, VintageUnavailableError, VDatumReleaseUnavailableError)
+
+# Fraction of a cell's width and height fetched around it for seamless blending.
+CELL_HALO_PCT = 0.10
 
 # Suppress rasterio boto3/dummysession spam
 logging.getLogger("rasterio.session").setLevel(logging.WARNING)
@@ -144,26 +155,76 @@ def _on_canvas(aligned: xr.DataArray, canvas: xr.DataArray) -> xr.DataArray:
     )
 
 
+def _halo_bbox(
+    cell_bbox: tuple[float, float, float, float], halo_pct: float = CELL_HALO_PCT
+) -> tuple[float, float, float, float]:
+    """The cell bbox grown by `halo_pct` of its size on every side: what a cell fetches."""
+    min_lon, min_lat, max_lon, max_lat = cell_bbox
+    lon_halo = (max_lon - min_lon) * halo_pct
+    lat_halo = (max_lat - min_lat) * halo_pct
+    return (min_lon - lon_halo, min_lat - lat_halo, max_lon + lon_halo, max_lat + lat_halo)
+
+
+def key_vintages(
+    policy: Any,
+    cell_bbox: tuple[float, float, float, float],
+    pin: vintages.VintageSet | None = None,
+) -> vintages.VintageSet:
+    """Vintages the policy's providers would use for a cell, known without fetching data.
+
+    Only providers that override `Provider.key_vintages` are asked. A pin that does not
+    cover the cell raises `VintagePinError`; any other failure leaves that provider out
+    (its vintages are still recorded on the cell after fetching).
+    """
+    fetch_bbox = _halo_bbox(cell_bbox)
+    found: list[vintages.VintageSet] = []
+    seen: set[str] = set()
+    for variable in policy.variables:
+        if variable.name != "elevation":
+            continue
+        for step in variable.steps:
+            if step.provider in seen:
+                continue
+            seen.add(step.provider)
+            try:
+                provider_cls = registry.get_provider_class(step.provider)
+            except Exception:
+                continue
+            if getattr(provider_cls, "key_vintages", None) is Provider.key_vintages:
+                continue
+            try:
+                found.append(provider_cls().key_vintages(fetch_bbox, pin))
+            except PIN_ERRORS:
+                raise
+            except Exception as e:
+                logger.warning(f"{step.provider}: vintages for the cache key unavailable: {e}")
+    return vintages.merge(found)
+
+
+def _set_vintage_attrs(ds: xr.Dataset, vs: vintages.VintageSet) -> None:
+    """Record a vintage set on a dataset: its canonical JSON and its stored set ID."""
+    ds.attrs["source_vintages_json"] = vintages.canonical_json(vs)
+    ds.attrs["vintage_set"] = vintages.save(vs)
+
+
 def _run_cell(
     policy: Any,
     cell_bbox: tuple[float, float, float, float],
     resolution: float | None,
     time: datetime | None,
     target_crs: str,
-    halo_pct: float = 0.10,
+    halo_pct: float = CELL_HALO_PCT,
+    pin: vintages.VintageSet | None = None,
 ) -> xr.Dataset:
-    """Execute fusion on a standard grid cell with a small context halo."""
+    """Execute fusion on a standard grid cell with a small context halo.
+
+    `pin` is a vintage set: providers that keep vintages serve the ones it names. The
+    vintages actually used are recorded as ``source_vintages_json`` and ``vintage_set``.
+    """
     # 1. Expand bbox by halo percentage to fetch context for seamless blending
     min_lon, min_lat, max_lon, max_lat = cell_bbox
-    lon_halo = (max_lon - min_lon) * halo_pct
-    lat_halo = (max_lat - min_lat) * halo_pct
-
-    fetch_bbox = (
-        min_lon - lon_halo,
-        min_lat - lat_halo,
-        max_lon + lon_halo,
-        max_lat + lat_halo,
-    )
+    fetch_bbox = _halo_bbox(cell_bbox, halo_pct)
+    cell_vintages: list[vintages.VintageSet] = []
 
     # We calculate explicit Reprojection bounds for Target CRS canvases.
     # The Halo padding ensures seamless pixel transitions across edges.
@@ -311,14 +372,19 @@ def _run_cell(
             if variable.skips_gmrt_derived(step):
                 step_filter["skip_gmrt_derived"] = True
 
+            fetch_kwargs: dict[str, Any] = {"filter": step_filter}
+            if pin is not None:
+                fetch_kwargs["pin"] = pin
             try:
                 # Fetch using the expanded halo bbox to ensure we grab edge data
                 fetched_data = provider_instance.fetch_layer(
                     fetch_bbox,
                     resolution=fetch_resolution_m,
                     crs="EPSG:4326",
-                    filter=step_filter,
+                    **fetch_kwargs,
                 )
+            except PIN_ERRORS:
+                raise
             except ProviderNoDataError as e:
                 logger.info(f"{step.provider}: NoData - {e}")
                 _record(step.provider, "nodata")
@@ -348,6 +414,8 @@ def _run_cell(
             # complex Dask blockwise warnings when filtering or reprojecting!
             with contextlib.suppress(AttributeError):
                 fetched_data = fetched_data.compute()
+
+            cell_vintages.append(vintages.from_attrs(getattr(fetched_data, "attrs", {})))
 
             # Extract per-provider source provenance from Dataset
             provider_source_id_da = None
@@ -606,6 +674,7 @@ def _run_cell(
     ds.attrs["provenance_dict"] = cell_provenance_dict
     # Serialised as JSON because zarr and netCDF attributes cannot hold a list of dicts.
     ds.attrs["step_outcomes_json"] = json.dumps(step_outcomes)
+    _set_vintage_attrs(ds, vintages.merge(cell_vintages))
 
     return cast(xr.Dataset, ds)
 
@@ -699,11 +768,14 @@ class _HydrateCellJob:
     policy_content_hash: str
     nan_ceiling: float | None
     target_zoom: int | None
+    pin: vintages.VintageSet | None = None
 
 
 def _cell_cache_hit(job: _HydrateCellJob) -> bool:
     """Return True when the job's cell is already cached by the current algorithm and grid."""
-    cache_path, _ = get_fused_cache_info(job.policy_input, job.cell_bbox, resolution=job.resolution)
+    cache_path, _ = get_fused_cache_info(
+        job.policy_input, job.cell_bbox, resolution=job.resolution, pin=job.pin
+    )
 
     # Ensure parent dir exists (lazy creation)
     if not cache_path.parent.exists():
@@ -733,7 +805,9 @@ def _cell_cache_hit(job: _HydrateCellJob) -> bool:
 
 def _hydrate_cell(job: _HydrateCellJob) -> str:
     """Fuse one uncached cell and write it to the cache; return "processed" or "failed"."""
-    cache_path, key_hash = get_fused_cache_info(job.policy_input, job.cell_bbox, resolution=job.resolution)
+    cache_path, key_hash = get_fused_cache_info(
+        job.policy_input, job.cell_bbox, resolution=job.resolution, pin=job.pin
+    )
     cell_bbox = job.cell_bbox
 
     policy_display_name = getattr(job.policy, "name", "Unnamed") or "Unnamed"
@@ -749,7 +823,7 @@ def _hydrate_cell(job: _HydrateCellJob) -> str:
             resolution=job.resolution,
             time=job.time,
             target_crs=job.policy.crs,
-            halo_pct=0.10,
+            pin=job.pin,
         )
 
         # Refuse to cache an incomplete cell. A cached zarr is treated as a valid
@@ -943,11 +1017,17 @@ def get_fused_cache_info(
     policy_input: str | Path,
     bbox: tuple[float, float, float, float],
     resolution: float = 30.0,
+    pin: vintages.VintageSet | None = None,
 ) -> tuple[Path, str]:
     """
     Returns the expected Path and the hash key for a fused Zarr cache file.
     Hashes the POLICY CONTENT + BBOX + RES to create a unique ID.
     This centralized function ensures metadata parity across all endpoints.
+
+    The key also carries the set of source vintages the cell would be built from (latest,
+    or those `pin` names), when any provider keeps vintages. A restated source therefore
+    builds a new cell beside the old one, and a pinned request whose vintages equal the
+    latest ones reuses the latest cells.
     """
     import json
 
@@ -994,6 +1074,9 @@ def get_fused_cache_info(
         "res": quantized_res,
         "crs": target_crs,
     }
+    vintage_key = vintages.set_id(key_vintages(policy, bbox, pin))
+    if vintage_key:
+        key_dict["vintage_set"] = vintage_key
     key_str = json.dumps(key_dict, sort_keys=True, default=str)
     key_hash = hashlib.md5(key_str.encode()).hexdigest()
 
@@ -1055,6 +1138,7 @@ def hydrate(
     target_zoom: int | None = None,
     max_nan_fraction: float | None = None,
     cell_timeout_s: float | None = None,
+    pin: vintages.VintageSet | None = None,
 ) -> dict[str, int]:
     """
     Hydrate the cache for a given bbox and resolution by processing all covering grid cells.
@@ -1075,6 +1159,7 @@ def hydrate(
                      Pass 1.0 to accept any cell that is not entirely NaN.
         cell_timeout_s: Seconds a cell's worker process may run before it is killed and the
                      cell failed. Defaults to TOPOBATHY_CELL_TIMEOUT_S, else 1800.
+        pin: Vintage set to build from (see `topobathykit.vintages`); default the latest.
     """
 
     policy = _resolve_policy(policy_input)
@@ -1112,6 +1197,7 @@ def hydrate(
             policy_content_hash=policy_content_hash,
             nan_ceiling=nan_ceiling,
             target_zoom=target_zoom,
+            pin=pin,
         )
         if _cell_cache_hit(job):
             if i % 10 == 0:
@@ -1184,10 +1270,16 @@ def run(
     use_cache: bool = True,
     target_zoom: int | None = None,
     source: str = "fuse",
+    pin: vintages.VintageSet | None = None,
 ) -> xr.Dataset:
     """
     Execute a fusion policy to generate a topobathymetric dataset.
     This public entrypoint chunks arbitrary bboxes into standard grid cells for caching.
+
+    `pin` is a vintage set (`topobathykit.vintages.load(set_id)`): the product is built from
+    the vintages it names instead of the latest, and raises `VintagePinError`,
+    `VintageUnavailableError` or `VDatumReleaseUnavailableError` when it cannot be. The
+    result's ``source_vintages`` and ``vintage_set`` attributes record what was used.
     """
     policy = _resolve_policy(policy_input)
     target_crs = policy.crs
@@ -1213,6 +1305,7 @@ def run(
             policy_input,
             bbox,
             resolution=resolution if resolution else 30.0,
+            pin=pin,
         )
         if use_cache and cache_path.exists():
             ds = cast(xr.Dataset, xr.open_dataset(cache_path, engine="zarr", decode_coords="all").load())
@@ -1222,6 +1315,8 @@ def run(
                 # exposes the same attributes as a freshly computed result.
                 if "provenance_dict" not in ds.attrs:
                     ds.attrs["provenance_dict"] = _collect_provenance([ds])
+                ds.attrs["source_vintages"] = vintages.from_attrs(ds.attrs)
+                ds.attrs["vintage_set"] = vintages.save(ds.attrs["source_vintages"])
                 return ds
             # Written by another fusion algorithm: fall through and rebuild the cell.
             logger.info(f"Fusion algorithm mismatch for {cache_path.name}. Rebuilding.")
@@ -1271,6 +1366,7 @@ def run(
             policy_input,
             cell_bbox,
             resolution=resolution if resolution else 30.0,
+            pin=pin,
         )
 
         ds_cell = None
@@ -1314,7 +1410,7 @@ def run(
                 resolution=resolution,
                 time=time,
                 target_crs=target_crs,
-                halo_pct=0.10,
+                pin=pin,
             )
 
             # Attributes
@@ -1382,6 +1478,7 @@ def run(
     # Collect provenance up front: the mosaic branch below clears
     # `cell_datasets` to free memory, so this cannot be deferred to the end.
     global_provenance = _collect_provenance(cell_datasets)
+    global_vintages = vintages.merge(vintages.from_attrs(ds.attrs) for ds in cell_datasets)
 
     # Mosaic the cells together
     if len(cell_datasets) == 1:
@@ -1523,6 +1620,8 @@ def run(
         "crs": target_crs,
         "mosaiced_from_cells": len(cells),
         "provenance_dict": global_provenance,
+        "source_vintages": global_vintages,
+        "vintage_set": vintages.save(global_vintages),
     }
     # Final mosaic diagnostics. Guard the percentage: an empty merged grid
     # (size 0) is a legitimate outcome for some cell sets and must not raise.

@@ -52,32 +52,50 @@ expensive to rebuild:
      - bbox → BAG download-URL list (NCEI ArcGIS API)
    * - ``metadata/ncei_bag_redirects.json``
      - NCEI landing-page URL → ``.bag`` file URL
-   * - ``noaa_bluetopo/tile_url_cache.json``
-     - tile_id → HTTPS asset URL (S3 glob lookup)
-   * - ``noaa_bluetopo/BlueTopo_Tile_Scheme.gpkg``
-     - tile footprint spatial index (downloaded from NOAA S3)
-   * - ``noaa_bluetopo/sidecars/``
-     - per-tile RAT ``.aux.xml`` files mapping pixel values to survey IDs;
-       ``.failed`` sentinels mark tiles whose RAT_Link is stale (404)
    * - ``noaa_topobathy/*.zip``
      - per-project tile-index shapefiles (one per lidar project)
    * - ``metadata/noaa_coastal_lidar.json``
      - project ID → folder name (S3 index HTML)
    * - ``metadata/noaa_project_extents.geojson``
      - project spatial bbox index (GeoJSON)
-   * - ``vdatum.sqlite``
-     - Local SQLite WAL cache containing NOAA VDatum API vertical offsets
 
 Discovery caches survive server restarts so tile generation is fully offline
 once a region is hydrated.  Invalidate them when you expect newly published
 survey data to be available.
 
+**Archived upstream vintages** (never purged): upstream sources that restate
+data keep every version they served, so a product can name and rebuild from the
+versions it used (see ``vintage_set`` in the README).  Purges, ``--clean`` and
+``/cache/clear`` skip these paths:
+
+.. list-table::
+   :widths: 40 60
+   :header-rows: 1
+
+   * - Path (relative to ``~/.cache/topobathykit/``)
+     - Stores
+   * - ``noaa_bluetopo/schemes/``
+     - every BlueTopo tile scheme downloaded (checked against NOAA S3 once a day)
+   * - ``noaa_bluetopo/archive/<tile>/<vintage>/``
+     - raw GeoTIFF and RAT of each tile vintage, SHA-256 checked, with ``vintage.json``
+   * - ``noaa_bluetopo/zarr/<tile>@<vintage>_navd88_v3.zarr``
+     - kept when no raw GeoTIFF of that vintage is archived (the only copy)
+   * - ``vdatum.sqlite``
+     - NOAA VDatum offsets per VDatum release (the API serves only the current one)
+   * - ``vintage_sets/``
+     - stored vintage sets, one JSON file per set ID
+
+Pre-archive files (``noaa_bluetopo/BlueTopo_Tile_Scheme.gpkg``,
+``tile_url_cache.json``, ``sidecars/``) are no longer used for new tiles; the
+migration below reads them as evidence.
+
 .. note::
 
-   ``noaa_bluetopo``, ``noaa_topobathy``, and ``usgs_3dep`` are *streaming
-   providers* — they never download raw source files.  They read Cloud
-   Optimized GeoTIFFs directly from S3 and write straight to provider zarr.
-   Only ``ncei_bag``, ``usgs_lidar``, and ``ncei_cudem`` populate tier 5.
+   ``noaa_topobathy`` and ``usgs_3dep`` are *streaming providers*: they read
+   Cloud Optimized GeoTIFFs directly from S3 and write straight to provider
+   zarr.  ``noaa_bluetopo`` downloads each tile vintage once into its archive
+   (above), which purges keep.  Only ``ncei_bag``, ``usgs_lidar``, and
+   ``ncei_cudem`` populate tier 5.
 
 
 Cache Manager
@@ -155,6 +173,11 @@ Arguments
 - ``--dry-run`` — show what would be deleted without deleting
 - ``--yes`` — skip confirmation prompts
 - ``--lock-timeout N`` — seconds before a ``.lock`` file is considered stale (default: 3600)
+- ``--migrate-vintages`` — label a cache built before vintage tracking (preview; add
+  ``--apply`` to change it).  Copies VDatum offsets under ``--vdatum-release`` (default
+  ``4.8``), records that release in BAG and topobathy Zarrs, renames BlueTopo Zarrs to
+  ``<tile>@<vintage>``, and moves fused cells to keys that name their vintages.  Run it
+  with the service stopped and the cache backed up.
 
 
 Common Scenarios
@@ -179,25 +202,11 @@ Common Scenarios
 
    python -m topobathykit.scripts.cache_manager --purge 4 --yes
 
-**NOAA has updated BlueTopo tiles (filenames changed with a new date stamp)**
+**NOAA has re-issued BlueTopo tiles**
 
-.. code-block:: bash
-
-   # Stale tile_url_cache entries will 404; purge tier 4 to force re-discovery
-   python -m topobathykit.scripts.cache_manager --purge 4 --yes
-
-**BlueTopo sidecar RAT_Links returning 404 (stale tile scheme)**
-
-When NOAA republishes a tile with a new date stamp, the ``RAT_Link`` URLs
-baked into the cached ``BlueTopo_Tile_Scheme.gpkg`` go stale.  The provider
-writes a ``.failed`` sentinel so downloads are not retried on every request,
-but the underlying surveys can no longer be resolved to human-readable names
-until the scheme is refreshed:
-
-.. code-block:: bash
-
-   # Purge tier 4 — clears the GPKG, sidecars, and .failed sentinels together
-   python -m topobathykit.scripts.cache_manager --purge 4 --yes
+Nothing to do.  The provider checks NOAA for a new tile scheme once a day; a
+re-issued tile becomes a new vintage on its next request and the old vintage
+stays archived.  ``TOPOBATHY_BLUETOPO_SCHEME_REFRESH=0`` turns the check off.
 
 **A new NOAA topobathy lidar project was added to the archive**
 
