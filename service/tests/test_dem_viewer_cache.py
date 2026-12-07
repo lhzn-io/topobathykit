@@ -51,7 +51,9 @@ def policy_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     pdir = root / "abcd1234"
     pdir.mkdir(parents=True)
     monkeypatch.setattr(dem_viewer, "_fused_zarr_root", lambda: root)
-    monkeypatch.setattr(dem_viewer, "_parse_dataset_id", lambda _root, _id: ("abcd1234", 1.0, 1.0, None))
+    monkeypatch.setattr(
+        dem_viewer, "_parse_dataset_id", lambda _root, _id, _bbox=None: (_id, "abcd1234", 1.0, 1.0, None)
+    )
     monkeypatch.setattr(dem_viewer, "_resolve_policy_dir", lambda _root, _prefix: pdir)
     return pdir
 
