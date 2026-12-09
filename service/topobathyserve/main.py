@@ -213,12 +213,33 @@ def _tile_cache_key(
     return params_str, hashlib.md5(params_str.encode()).hexdigest()[:8]
 
 
+def _without_storage_encoding[T: (xr.DataArray, xr.Dataset)](obj: T) -> T:
+    """A copy of *obj* that carries no encoding from the store it was read from.
+
+    A fusion of a single cell returns the cached cell as read from its zarr store, so
+    every variable, coordinates included, carries that store's encoding: the zarr v3
+    codecs (``serializer``, ``compressors``, ``filters``, ``shards``) and ``_FillValue``.
+    Writers then fail: zarr v2 refuses ``serializer``, and rioxarray refuses to tag
+    nodata over the ``_FillValue`` already in encoding. ``_FillValue`` and
+    ``missing_value`` are also dropped from attrs, so each writer sets nodata itself.
+    """
+    out: T = obj.drop_encoding()
+    variables: list[xr.Variable] = list(out.variables.values()) if isinstance(out, xr.Dataset) else []
+    if isinstance(out, xr.DataArray):
+        variables = [out.variable, *(coord.variable for coord in out.coords.values())]
+    for var in variables:
+        var.attrs.pop("_FillValue", None)
+        var.attrs.pop("missing_value", None)
+    return out
+
+
 def _geotiff_bytes(elevation: xr.DataArray, policy_crs: str | None) -> bytes:
     """Encode fused elevation as a GeoTIFF with its CRS and NaN nodata tagged.
 
     Datasets assembled from cached cells can arrive without a CRS, so the policy CRS
     is written when the array has none. Neither tag is written back to the caller's array.
     """
+    elevation = _without_storage_encoding(elevation)
     if elevation.rio.crs is None and policy_crs is not None:
         elevation = elevation.rio.write_crs(policy_crs)
     elevation = elevation.rio.write_nodata(np.nan)
@@ -311,9 +332,11 @@ def _zarr_zip_response(ds_out: xr.Dataset) -> FileResponse:
     zarr_format=2 keeps the export readable by Zarr.jl, which also needs an explicit
     fill value on the integer source_elevation array. The fill value goes in encoding
     only: xarray refuses to encode a variable that also carries _FillValue in attrs.
+    Encodings read from a cached cell's zarr v3 store are dropped first (see
+    `_without_storage_encoding`).
     """
+    ds_out = _without_storage_encoding(ds_out)
     if "source_elevation" in ds_out:
-        ds_out["source_elevation"].attrs.pop("_FillValue", None)
         ds_out["source_elevation"].encoding["_FillValue"] = 0
 
     tmpdir = tempfile.mkdtemp()
