@@ -320,7 +320,7 @@ def _slice_and_downsample(content: bytes, dtype: type, meta: dict[str, Any], gri
     canvas: np.ndarray = np.frombuffer(content, dtype=dtype).reshape(full_h, full_w)[row0:row1, col0:col1]
     if canvas.shape != (out_h, out_w):
         canvas = _downsample(canvas, out_h, out_w)
-    return np.ascontiguousarray(canvas).tobytes()
+    return bytes(np.ascontiguousarray(canvas).tobytes())
 
 
 @router.get("/datasets")
