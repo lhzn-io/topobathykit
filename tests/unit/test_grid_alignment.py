@@ -86,13 +86,13 @@ def _isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     registry.register("it_west_surface", _WestHalfSurface)
 
 
-def _policy(tmp_path: Path, provider: str) -> Any:
+def _policy(tmp_path: Path, provider: str, crs: str = "EPSG:3857") -> Any:
     content = {
         "name": "AlignmentTest",
-        "crs": "EPSG:3857",
+        "crs": crs,
         "variables": [{"name": "elevation", "steps": [{"provider": provider, "operation": "overwrite"}]}],
     }
-    path = tmp_path / f"{provider}.yaml"
+    path = tmp_path / f"{provider}_{crs.replace(':', '')}.yaml"
     path.write_text(yaml.dump(content))
     return runtime._resolve_policy(str(path))
 
@@ -115,7 +115,8 @@ def _duplicate_fraction(values: np.ndarray, axis: int) -> float:
 def _canvas_lonlat(ds: xr.Dataset) -> tuple[np.ndarray, np.ndarray]:
     xx, yy = np.meshgrid(ds.x.values, ds.y.values)
     to_geo = Transformer.from_crs("EPSG:3857", "EPSG:4326", always_xy=True)
-    return to_geo.transform(xx, yy)
+    lon, lat = to_geo.transform(xx, yy)
+    return np.asarray(lon), np.asarray(lat)
 
 
 def test_ground_resolution_of_mercator_and_geographic_cells() -> None:
@@ -207,3 +208,29 @@ def test_average_resampling_masks_mostly_empty_cells() -> None:
             np.testing.assert_allclose(vals[:, 40], expected, rtol=0, atol=1e-3)
         else:
             assert np.isnan(vals[:, 40]).all()
+
+
+def test_projected_cells_leave_no_strip_between_them(tmp_path: Path) -> None:
+    """Cells fused in UTM cover the whole lon/lat box, including the meridians between them.
+
+    In EPSG:6347 at 41N, 1.25 degrees east of the central meridian, a meridian shifts
+    about 70 m in x over a 0.05 degree cell. Cells used to be clipped to the box of
+    their south-west and north-east corners, so each pair of columns left a strip that
+    no cell covered, and a fused box was empty there for most of its height.
+    """
+    utm = "EPSG:6347"
+    res_m = 10.0
+    bbox = (-73.80, 40.90, -73.70, 41.00)  # 2 x 2 cells of 0.05 degrees
+    _policy(tmp_path, "it_surface", utm)
+    policy_path = tmp_path / "it_surface_EPSG6347.yaml"
+    ds = runtime.run(str(policy_path), bbox, resolution=res_m, use_cache=False)
+    values = ds["elevation"].values
+    xx, yy = np.meshgrid(ds.x.values, ds.y.values)
+    lon, lat = Transformer.from_crs(utm, "EPSG:4326", always_xy=True).transform(xx, yy)
+    inside = (lon > bbox[0]) & (lon < bbox[2]) & (lat > bbox[1]) & (lat < bbox[3])
+    assert inside.sum() > 100_000
+    assert np.isfinite(values[inside]).all()
+
+    # And no cell boundary carries a step: values follow the field to within a pixel's change.
+    step = 3000.0 * res_m / METERS_PER_DEG_LAT
+    assert np.abs(values[inside] - _field(lon[inside], lat[inside])).max() < step

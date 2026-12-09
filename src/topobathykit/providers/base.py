@@ -318,12 +318,16 @@ def grid_for_bounds(
     crs: str,
     resolution_m: float,
     pad_px: int = 0,
+    snap: bool = False,
 ) -> tuple[Any, tuple[int, int]]:
     """Return (transform, (height, width)) of a north-up grid covering `bounds`.
 
     `bounds` (west, south, east, north) and the grid are in `crs`. `resolution_m` is
     a ground resolution in metres; for a geographic CRS it is converted to degrees
     at the mid latitude of the bounds. `pad_px` adds that many cells on every side.
+    With `snap`, the edges move outward to whole multiples of the pixel size, the
+    global grid the runtime canvas uses, so in a projected CRS a source already on
+    that grid lands on it pixel for pixel.
     """
     import math
 
@@ -344,6 +348,15 @@ def grid_for_bounds(
     south -= res_y * pad_px
     north += res_y * pad_px
 
+    if snap:
+        west = math.floor(west / res_x) * res_x
+        east = math.ceil(east / res_x) * res_x
+        south = math.floor(south / res_y) * res_y
+        north = math.ceil(north / res_y) * res_y
+        width = max(1, round((east - west) / res_x))
+        height = max(1, round((north - south) / res_y))
+        return Affine.translation(west, north) @ Affine.scale(res_x, -res_y), (height, width)
+
     width = max(1, math.ceil((east - west) / res_x))
     height = max(1, math.ceil((north - south) / res_y))
     transform = Affine.translation(west, north) @ Affine.scale(res_x, -res_y)
@@ -358,6 +371,58 @@ def _strip_nodata(da: xr.DataArray) -> xr.DataArray:
     out.encoding.pop("_FillValue", None)
     out.encoding.pop("missing_value", None)
     return cast(xr.DataArray, out.rio.write_nodata(None, encoded=False))
+
+
+# A grid offset within this many pixels of a whole number counts as whole.
+_ALIGNED_TOLERANCE_PX = 1.0e-6
+
+
+def _whole_pixel_offset(da: xr.DataArray, crs: Any, transform: Any) -> tuple[int, int] | None:
+    """(row, column) offset of the target grid in `da`'s pixels, if it is a whole number.
+
+    None unless both grids share the CRS, pixel size and orientation and their
+    origins differ by whole pixels. Then every target pixel center is a source
+    pixel center, and resampling reduces to copying.
+    """
+    from pyproj import CRS
+
+    try:
+        src_crs = da.rio.crs
+        src = da.rio.transform()
+    except Exception:
+        return None
+    if src_crs is None or CRS.from_user_input(src_crs) != CRS.from_user_input(crs):
+        return None
+    if src.b != 0 or src.d != 0 or transform.b != 0 or transform.d != 0:
+        return None
+    for s, t in ((src.a, transform.a), (src.e, transform.e)):
+        if s == 0 or abs(t - s) > abs(s) * _ALIGNED_TOLERANCE_PX:
+            return None
+    col = (transform.c - src.c) / src.a
+    row = (transform.f - src.f) / src.e
+    if abs(col - round(col)) > _ALIGNED_TOLERANCE_PX or abs(row - round(row)) > _ALIGNED_TOLERANCE_PX:
+        return None
+    return int(round(row)), int(round(col))
+
+
+def _copy_aligned(
+    da: xr.DataArray, transform: Any, shape: tuple[int, int], offset: tuple[int, int], fill: Any
+) -> xr.DataArray:
+    """`da` on the target grid by index: source pixel (i + row, j + col) becomes (i, j)."""
+    height, width = shape
+    row, col = offset
+    src_h, src_w = da.shape[-2:]
+    out = np.full((*da.shape[:-2], height, width), fill, dtype=da.dtype)
+    r0, r1 = max(0, -row), min(height, src_h - row)
+    c0, c1 = max(0, -col), min(width, src_w - col)
+    if r0 < r1 and c0 < c1:
+        out[..., r0:r1, c0:c1] = np.asarray(da.values)[..., r0 + row : r1 + row, c0 + col : c1 + col]
+    y_dim, x_dim = da.dims[-2:]
+    coords: dict[Any, Any] = {dim: da.coords[dim] for dim in da.dims[:-2] if dim in da.coords}
+    coords[x_dim] = transform.c + (np.arange(width) + 0.5) * transform.a
+    coords[y_dim] = transform.f + (np.arange(height) + 0.5) * transform.e
+    result = xr.DataArray(out, dims=da.dims, coords=coords, attrs=dict(da.attrs), name=da.name)
+    return cast(xr.DataArray, result.rio.write_crs(da.rio.crs).rio.write_transform(transform))
 
 
 def align_to_grid(
@@ -381,6 +446,10 @@ def align_to_grid(
 
     Either way coverage edges do not grow into no-data, and no-data never pulls
     values towards a fill value.
+
+    A source whose pixels coincide with the grid's (same CRS and pixel size, origin
+    a whole number of pixels away) is copied by index instead, so its values reach
+    the grid unchanged whatever the resampling.
     """
     from rasterio.enums import Resampling
 
@@ -388,16 +457,25 @@ def align_to_grid(
         resampling = Resampling.bilinear
     height, width = shape
     grid_kw: dict[str, Any] = {"transform": transform, "shape": (height, width)}
+    offset = _whole_pixel_offset(da, crs, transform)
+    nodata = da.rio.nodata
 
     if resampling == Resampling.nearest:
+        if offset is not None:
+            floating = np.issubdtype(da.dtype, np.floating)
+            fill = nodata if nodata is not None else (np.nan if floating else 0)
+            out = _copy_aligned(da, transform, shape, offset, fill)
+            return cast(xr.DataArray, out.rio.write_nodata(nodata) if nodata is not None else out)
         return cast(xr.DataArray, da.rio.reproject(crs, resampling=Resampling.nearest, **grid_kw))
 
     src = da if np.issubdtype(da.dtype, np.floating) else da.astype(np.float32)
     valid = src.notnull()
-    nodata = da.rio.nodata
     if nodata is not None and not np.isnan(nodata):
         valid = valid & (src != nodata)
     src = _strip_nodata(src.where(valid)).rio.write_nodata(np.nan, encoded=False)
+
+    if offset is not None:
+        return _copy_aligned(src, transform, shape, offset, np.nan)
 
     out = src.rio.reproject(crs, resampling=resampling, nodata=np.nan, **grid_kw)
 
@@ -570,7 +648,10 @@ class Provider(ABC):
             crs: Coordinate Reference System string (default: EPSG:4326).
             **kwargs: Additional provider-specific arguments (e.g., filters). ``pin`` is a
                 vintage set (see `topobathykit.vintages`): a provider that keeps vintages
-                serves the ones it names instead of the latest.
+                serves the ones it names instead of the latest. ``target_grid`` is the
+                runtime canvas as ``(crs, transform, (height, width))``: a provider that
+                resamples its sources may resample them straight onto it, so they are
+                resampled once rather than twice.
 
         Returns:
             xr.DataArray or xr.Dataset:

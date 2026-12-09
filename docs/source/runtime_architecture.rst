@@ -49,10 +49,10 @@ Runtime Engine (``topobathykit.runtime``)
 
 The entry point ``run(policy_path, bbox)`` orchestrates the entire process:
 
-1.  **Canvas Initialization**: Creates a blank ``xarray.Dataset`` covering the requested BBox in the Policy's CRS.
+1.  **Canvas Initialization**: Creates a blank ``xarray.Dataset`` covering the requested BBox in the Policy's CRS, on a global grid of whole multiples of the resolution. In a projected CRS the canvas and the cell clip enclose the whole lon/lat box, from points along all four edges, so adjacent cells overlap rather than leave strips where meridians or parallels cross grid lines.
 2.  **Step Execution**: Iterates through policy steps.
-3.  **Data Fetching**: Calls ``provider.fetch_layer()`` at the ground resolution of one canvas cell (``resolution * cos(lat)`` for an EPSG:3857 canvas).
-4.  **Alignment**: Resamples the fetched layer onto the Canvas pixel grid with ``providers.base.align_to_grid``: bilinear, or average when the source is at least 1.5 times finer than the canvas, masked by the source's valid footprint so no-data does not bleed. Source ids use nearest.
+3.  **Data Fetching**: Calls ``provider.fetch_layer()`` at the ground resolution of one canvas cell (``resolution * cos(lat)`` for an EPSG:3857 canvas), passing the canvas as ``target_grid``. A provider that resamples its sources (``noaa_topobathy``) resamples them onto that grid, so they are resampled once.
+4.  **Alignment**: Resamples the fetched layer onto the Canvas pixel grid with ``providers.base.align_to_grid``: bilinear, or average when the source is at least 1.5 times finer than the canvas, masked by the source's valid footprint so no-data does not bleed. Source ids use nearest. A source whose pixels coincide with the canvas's (same CRS and pixel size, origin a whole number of pixels away) is copied unchanged: a 1 m survey in EPSG:6347 fused onto a 1 m EPSG:6347 canvas keeps its values exactly.
 5.  **Composition**: Applies the blening operator (Overwrite/Feather) to merge the aligned layer into the canvas.
 
 Providers (``topobathykit.providers``)
