@@ -316,20 +316,29 @@ class NoaaTopobathyProvider(Provider):
         # Every tile of every project is resampled onto the same grid before merging.
         # merge_arrays over differing grids takes its output grid from the first input
         # and resamples the rest with nearest, so the result depended on tile order.
-        # The grid covers the fetch bbox at the requested ground resolution (the
-        # finest tile's resolution when none is given), in the requested CRS.
-        grid_crs = crs or "EPSG:4326"
-        grid_bounds = (west, south, east, north) if str(grid_crs).upper() == "EPSG:4326" else bbox
+        # The runtime passes its canvas as `target_grid` (crs, transform, (height,
+        # width)), so tiles are resampled once, onto the canvas itself; a tile whose
+        # pixels coincide with the canvas's is then copied unchanged. Without one,
+        # the grid covers the fetch bbox at the requested ground resolution (the
+        # finest tile's resolution when none is given), in the requested CRS, with
+        # its edges snapped to whole multiples of the pixel size as the canvas's are.
         mid_lat = (south + north) / 2.0
-        if resolution:
-            grid_res = float(resolution)
+        target_grid = kwargs.get("target_grid")
+        if target_grid is not None:
+            grid_crs, grid_transform, grid_shape = target_grid
+            grid_res = ground_resolution_m(grid_transform, grid_crs, mid_lat)
         else:
-            grid_res = min(
-                ground_resolution_m(da.rio.transform(), da.rio.crs, mid_lat)
-                for _, das in fetched
-                for da in das
-            )
-        grid_transform, grid_shape = grid_for_bounds(grid_bounds, grid_crs, grid_res)
+            grid_crs = crs or "EPSG:4326"
+            grid_bounds = (west, south, east, north) if str(grid_crs).upper() == "EPSG:4326" else bbox
+            if resolution:
+                grid_res = float(resolution)
+            else:
+                grid_res = min(
+                    ground_resolution_m(da.rio.transform(), da.rio.crs, mid_lat)
+                    for _, das in fetched
+                    for da in das
+                )
+            grid_transform, grid_shape = grid_for_bounds(grid_bounds, grid_crs, grid_res, snap=True)
 
         project_layers = []
         for pid, project_das in fetched:

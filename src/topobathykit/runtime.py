@@ -72,7 +72,10 @@ logger = logging.getLogger(__name__)
 #   2: ground-resolution fetch, bilinear/average alignment, deterministic merges,
 #      BAG surveys ordered newest first.
 #   3: BlueTopo's GMRT-derived contributors skipped when the policy has a gmrt step.
-FUSION_ALGO_VERSION = 3
+#   4: NOAA topobathy resampled once, onto the canvas (a source on the canvas grid is
+#      copied unchanged); in projected CRSs cells clip to bounds enclosing the whole
+#      lon/lat cell, so adjacent cells no longer leave uncovered strips.
+FUSION_ALGO_VERSION = 4
 
 
 def _cache_algo_matches(attrs: dict[str, Any]) -> bool:
@@ -165,6 +168,27 @@ def _halo_bbox(
     return (min_lon - lon_halo, min_lat - lat_halo, max_lon + lon_halo, max_lat + lat_halo)
 
 
+# Points per edge when a lon/lat box is carried into a projected CRS.
+_BOUNDS_DENSIFY_PTS = 21
+
+
+def _bounds_in_crs(
+    bbox: tuple[float, float, float, float], target_crs: str
+) -> tuple[float, float, float, float]:
+    """(min_x, min_y, max_x, max_y) in `target_crs` enclosing the whole EPSG:4326 `bbox`.
+
+    The bounds come from points along all four edges. The south-west and north-east
+    corners alone do not enclose the box when meridians or parallels are not grid
+    lines: in UTM 18N at 41N, 1.3 degrees east of the central meridian, a meridian
+    shifts about 80 m in x over a 0.05 degree cell, so adjacent cells clipped to
+    their corner boxes left strips about 80 m wide that no cell covered. In EPSG:3857 the
+    result equals the corner box exactly.
+    """
+    transformer = Transformer.from_crs("EPSG:4326", target_crs, always_xy=True)
+    min_x, min_y, max_x, max_y = transformer.transform_bounds(*bbox, densify_pts=_BOUNDS_DENSIFY_PTS)
+    return float(min_x), float(min_y), float(max_x), float(max_y)
+
+
 def key_vintages(
     policy: Any,
     cell_bbox: tuple[float, float, float, float],
@@ -222,7 +246,7 @@ def _run_cell(
     vintages actually used are recorded as ``source_vintages_json`` and ``vintage_set``.
     """
     # 1. Expand bbox by halo percentage to fetch context for seamless blending
-    min_lon, min_lat, max_lon, max_lat = cell_bbox
+    _, min_lat, _, max_lat = cell_bbox
     fetch_bbox = _halo_bbox(cell_bbox, halo_pct)
     cell_vintages: list[vintages.VintageSet] = []
 
@@ -231,18 +255,10 @@ def _run_cell(
 
     # Reproject BBox if Target CRS is not EPSG:4326
     if target_crs != "EPSG:4326":
-        transformer = Transformer.from_crs("EPSG:4326", target_crs, always_xy=True)
-        # Fetch canvas bounds using the HALO bbox
-        f_min_x, f_min_y = transformer.transform(fetch_bbox[0], fetch_bbox[1])
-        f_max_x, f_max_y = transformer.transform(fetch_bbox[2], fetch_bbox[3])
-        fetch_min_x, fetch_max_x = min(f_min_x, f_max_x), max(f_min_x, f_max_x)
-        fetch_min_y, fetch_max_y = min(f_min_y, f_max_y), max(f_min_y, f_max_y)
-
-        # We also need the EXACT cell bounds in the target CRS to clip the halo away later
-        c_min_x, c_min_y = transformer.transform(min_lon, min_lat)
-        c_max_x, c_max_y = transformer.transform(max_lon, max_lat)
-        clip_min_x, clip_max_x = min(c_min_x, c_max_x), max(c_min_x, c_max_x)
-        clip_min_y, clip_max_y = min(c_min_y, c_max_y), max(c_min_y, c_max_y)
+        # Canvas bounds from the HALO bbox, and the cell's own bounds to clip the halo
+        # away later. Both enclose the whole lon/lat box (see _bounds_in_crs).
+        fetch_min_x, fetch_min_y, fetch_max_x, fetch_max_y = _bounds_in_crs(fetch_bbox, target_crs)
+        clip_min_x, clip_min_y, clip_max_x, clip_max_y = _bounds_in_crs(cell_bbox, target_crs)
 
     else:
         fetch_min_x, fetch_min_y, fetch_max_x, fetch_max_y = fetch_bbox
@@ -372,7 +388,11 @@ def _run_cell(
             if variable.skips_gmrt_derived(step):
                 step_filter["skip_gmrt_derived"] = True
 
-            fetch_kwargs: dict[str, Any] = {"filter": step_filter}
+            # The canvas grid, so a provider that resamples can resample onto it once.
+            fetch_kwargs: dict[str, Any] = {
+                "filter": step_filter,
+                "target_grid": (target_crs, transform, (height, width)),
+            }
             if pin is not None:
                 fetch_kwargs["pin"] = pin
             try:
@@ -1578,11 +1598,7 @@ def run(
 
     # Clip to the exact requested bbox, reprojecting bounds to target CRS if needed.
     if target_crs != "EPSG:4326":
-        transformer = Transformer.from_crs("EPSG:4326", target_crs, always_xy=True)
-        r_min_x, r_min_y = transformer.transform(start_lon, start_lat)
-        r_max_x, r_max_y = transformer.transform(end_lon, end_lat)
-        req_min_x, req_max_x = min(r_min_x, r_max_x), max(r_min_x, r_max_x)
-        req_min_y, req_max_y = min(r_min_y, r_max_y), max(r_min_y, r_max_y)
+        req_min_x, req_min_y, req_max_x, req_max_y = _bounds_in_crs(bbox, target_crs)
     else:
         req_min_x, req_min_y = start_lon, start_lat
         req_max_x, req_max_y = end_lon, end_lat
