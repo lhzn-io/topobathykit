@@ -1,25 +1,142 @@
+"""Persistent manifest of cached STAC assets and of searches that found nothing.
+
+Several processes share one manifest file: the service, its hydration job and each
+cell's worker. A writer takes an exclusive lock on a sidecar ``<name>.lock`` file,
+reads the manifest, changes it and replaces it in one step (temporary file in the
+same directory, ``fsync``, ``os.replace``), so a reader always opens a complete file
+and a writer killed partway through leaves the previous version in place.
+
+Older versions rewrote the file in place (seek, dump, truncate). A writer stopped
+after writing a shorter manifest but before truncating left a complete manifest
+followed by the tail of the longer one, which no JSON parser accepts; every later
+read and write then failed. Such a file is recovered here: its first complete JSON
+object is kept and written back.
+"""
+
+import contextlib
 import fcntl
 import json
 import logging
+import os
+import tempfile
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
 
+def _empty() -> dict[str, list[dict[str, Any]]]:
+    return {"items": [], "searches": []}
+
+
 class OfflineManifest:
     """
-    Thread-safe persistent manifest for tracking cached STAC assets.
+    Process-safe persistent manifest for tracking cached STAC assets.
     Maps spatial bounds/collections to Asset URLs, enabling offline lookup.
     """
 
     def __init__(self, cache_dir: Path, filename: str = "stac_manifest.json") -> None:
         self.manifest_path = cache_dir / filename
+        self.lock_path = cache_dir / f"{filename}.lock"
         self._ensure_manifest()
 
+    # -- storage -----------------------------------------------------------------
+
+    @contextlib.contextmanager
+    def _locked(self) -> Iterator[None]:
+        """Hold the exclusive writer lock (a sidecar file, since replacing swaps inodes)."""
+        with open(self.lock_path, "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+
+    def _write(self, data: dict[str, Any]) -> None:
+        """Replace the manifest with `data` in one step. Call with the lock held."""
+        fd, tmp = tempfile.mkstemp(
+            dir=self.manifest_path.parent, prefix=f".{self.manifest_path.name}.", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(data, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.manifest_path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+
+    def _read(self) -> dict[str, Any]:
+        """Return the manifest, recovering (under the lock) one left corrupt by an older writer."""
+        try:
+            text = self.manifest_path.read_text()
+        except FileNotFoundError:
+            return _empty()
+        try:
+            data: dict[str, Any] = json.loads(text)
+            return data
+        except json.JSONDecodeError:
+            pass
+        with self._locked():
+            return self._recover()
+
+    def _recover(self) -> dict[str, Any]:
+        """Keep the first complete JSON object of a corrupt manifest and write it back.
+
+        Call with the lock held. Rereads the file first, since another process may have
+        repaired it while this one waited for the lock.
+        """
+        try:
+            text = self.manifest_path.read_text()
+        except FileNotFoundError:
+            return _empty()
+        try:
+            data: dict[str, Any] = json.loads(text)
+            return data
+        except json.JSONDecodeError:
+            pass
+        try:
+            obj, end = json.JSONDecoder().raw_decode(text)
+        except json.JSONDecodeError:
+            obj, end = None, 0
+        if isinstance(obj, dict):
+            data = obj
+            logger.warning(
+                f"Manifest {self.manifest_path} had {len(text) - end} bytes after its JSON "
+                f"(an interrupted rewrite); kept the first {end} bytes "
+                f"({len(data.get('items', []))} items, {len(data.get('searches', []))} searches)"
+            )
+        else:
+            data = _empty()
+            logger.warning(f"Manifest {self.manifest_path} was unreadable; starting an empty one")
+        data.setdefault("items", [])
+        data.setdefault("searches", [])
+        self._write(data)
+        return data
+
+    def _load_for_update(self) -> dict[str, Any]:
+        """Read the manifest for a change. Call with the lock held."""
+        try:
+            text = self.manifest_path.read_text()
+        except FileNotFoundError:
+            return _empty()
+        try:
+            data: dict[str, Any] = json.loads(text)
+            return data
+        except json.JSONDecodeError:
+            return self._recover()
+
     def _ensure_manifest(self) -> None:
-        if not self.manifest_path.exists():
-            with open(self.manifest_path, "w") as f:
-                json.dump({"items": [], "searches": []}, f)
+        if self.manifest_path.exists():
+            return
+        with self._locked():
+            if not self.manifest_path.exists():
+                self._write(_empty())
+
+    # -- items -------------------------------------------------------------------
 
     def add_item(
         self, collection_id: str, bbox: tuple, asset_href: str, properties: dict | None = None
@@ -34,11 +151,9 @@ class OfflineManifest:
             "properties": properties or {},
         }
 
-        # Lock and Update
         try:
-            with open(self.manifest_path, "r+") as f:
-                fcntl.flock(f, fcntl.LOCK_EX)
-                data = json.load(f)
+            with self._locked():
+                data = self._load_for_update()
 
                 # Check for duplicate (by Base URL - ignoring SAS tokens)
                 # This prevents accumulation of the same asset with different expiring signatures.
@@ -55,10 +170,7 @@ class OfflineManifest:
                 else:
                     data["items"].append(entry)
 
-                f.seek(0)
-                json.dump(data, f, indent=2)
-                f.truncate()
-                fcntl.flock(f, fcntl.LOCK_UN)
+                self._write(data)
         except Exception as e:
             logger.error(f"Failed to update manifest: {e}")
 
@@ -68,13 +180,7 @@ class OfflineManifest:
         search_bbox: (minx, miny, maxx, maxy)
         """
         try:
-            # Shared lock for reading? Or just quick read.
-            # "r" open doesn't blocking-wait on lock usually unless we flock it.
-            # Let's be safe and use shared lock.
-            with open(self.manifest_path) as f:
-                fcntl.flock(f, fcntl.LOCK_SH)
-                data = json.load(f)
-                fcntl.flock(f, fcntl.LOCK_UN)
+            data = self._read()
 
             matches = []
             s_minx, s_miny, s_maxx, s_maxy = search_bbox
@@ -103,9 +209,8 @@ class OfflineManifest:
         try:
             target_base = href.split("?")[0]
 
-            with open(self.manifest_path, "r+") as f:
-                fcntl.flock(f, fcntl.LOCK_EX)
-                data = json.load(f)
+            with self._locked():
+                data = self._load_for_update()
 
                 original_len = len(data.get("items", []))
                 # Filter out matching items
@@ -113,13 +218,11 @@ class OfflineManifest:
 
                 if len(data["items"]) < original_len:
                     logger.debug(f"Removed {original_len - len(data['items'])} stale items from manifest.")
-                    f.seek(0)
-                    json.dump(data, f, indent=2)
-                    f.truncate()
-
-                fcntl.flock(f, fcntl.LOCK_UN)
+                    self._write(data)
         except Exception as e:
             logger.error(f"Failed to remove item from manifest: {e}")
+
+    # -- negative cache ----------------------------------------------------------
 
     def record_search(self, collection_id: str, bbox: tuple, found_count: int) -> None:
         """
@@ -136,9 +239,8 @@ class OfflineManifest:
         }
 
         try:
-            with open(self.manifest_path, "r+") as f:
-                fcntl.flock(f, fcntl.LOCK_EX)
-                data = json.load(f)
+            with self._locked():
+                data = self._load_for_update()
 
                 if "searches" not in data:
                     data["searches"] = []
@@ -153,11 +255,7 @@ class OfflineManifest:
 
                 if not is_duplicate:
                     data["searches"].append(entry)
-                    f.seek(0)
-                    json.dump(data, f, indent=2)
-                    f.truncate()
-
-                fcntl.flock(f, fcntl.LOCK_UN)
+                    self._write(data)
         except Exception as e:
             logger.error(f"Failed to record search in manifest: {e}")
 
@@ -167,10 +265,7 @@ class OfflineManifest:
         region that returned 0 results.
         """
         try:
-            with open(self.manifest_path) as f:
-                fcntl.flock(f, fcntl.LOCK_SH)
-                data = json.load(f)
-                fcntl.flock(f, fcntl.LOCK_UN)
+            data = self._read()
 
             s_minx, s_miny, s_maxx, s_maxy = search_bbox
 
