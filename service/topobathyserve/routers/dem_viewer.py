@@ -145,7 +145,8 @@ MOSAIC_BUILD_MAX_DIM = 8192
 # Recorded in each mosaic sidecar; a sidecar written by another version is rebuilt.
 # 2: short gaps filled as in /fuse (#40).
 # 3: elevation downsampled by area average, not nearest neighbor, when the build is capped (#59).
-MOSAIC_VERSION = 3
+# 4: projected datasets other than EPSG:3857 reprojected onto the lon/lat grid /meta reports.
+MOSAIC_VERSION = 4
 
 # Rows (or columns) per block when area-averaging, bounding the float64 working set.
 _AREA_BLOCK = 256
@@ -320,7 +321,7 @@ def _slice_and_downsample(content: bytes, dtype: type, meta: dict[str, Any], gri
     canvas: np.ndarray = np.frombuffer(content, dtype=dtype).reshape(full_h, full_w)[row0:row1, col0:col1]
     if canvas.shape != (out_h, out_w):
         canvas = _downsample(canvas, out_h, out_w)
-    return np.ascontiguousarray(canvas).tobytes()
+    return bytes(np.ascontiguousarray(canvas).tobytes())
 
 
 @router.get("/datasets")
@@ -333,6 +334,64 @@ async def list_datasets(source: str | None = None) -> list[dict[str, Any]]:
     root = _fused_zarr_root()
     sources = set(source.split(",")) if source else None
     return _list_datasets_sync(root, source_filter=sources)
+
+
+def _reprojects_to_lonlat(crs: Any) -> bool:
+    """Whether a dataset in `crs` is served reprojected onto the lon/lat grid of /meta.
+
+    /meta reports bounds in degrees, and the viewer lays the grid out evenly between
+    them. That holds for EPSG:4326 and, over a dataset's extent, near enough for
+    EPSG:3857, whose x follows longitude and y latitude. In other projected CRSs
+    (UTM, state plane) grid lines cross meridians and parallels, so painting the
+    native grid between degree bounds shears it and offsets features.
+    """
+    from pyproj import CRS
+
+    try:
+        crs_obj = CRS.from_user_input(crs)
+    except Exception:
+        return False
+    return bool(crs_obj.is_projected) and crs_obj.to_epsg() != 3857
+
+
+def _onto_meta_grid(
+    canvas: np.ndarray, meta: dict[str, Any], x_min: float, y_max: float, cdx: float, cdy: float
+) -> np.ndarray:
+    """Reproject a native mosaic canvas onto the lon/lat grid that *meta* describes.
+
+    *canvas* has its pixel centers at ``x_min + j * cdx``, ``y_max - i * cdy`` in the
+    dataset's CRS. The /meta grid spans ``meta["bounds"]`` with its first and last
+    pixels on the bounds' edges and the same pixel count. Elevation is resampled
+    bilinearly and source ids by nearest neighbor, both through `align_to_grid`, so
+    no-data does not bleed. Canvases in other CRSs are returned unchanged.
+    """
+    if not _reprojects_to_lonlat(meta["crs"]):
+        return canvas
+    from affine import Affine
+    from rasterio.enums import Resampling
+
+    from topobathykit.providers.base import align_to_grid
+
+    height, width = canvas.shape
+    west, south, east, north = meta["bounds"]
+    gdx = (east - west) / (width - 1) if width > 1 else east - west
+    gdy = (north - south) / (height - 1) if height > 1 else north - south
+    src = xr.DataArray(
+        canvas,
+        dims=("y", "x"),
+        coords={"y": y_max - np.arange(height) * cdy, "x": x_min + np.arange(width) * cdx},
+    )
+    src = src.rio.write_crs(meta["crs"]).rio.write_transform(
+        Affine.translation(x_min - cdx / 2, y_max + cdy / 2) @ Affine.scale(cdx, -cdy)
+    )
+    dst_transform = Affine.translation(west - gdx / 2, north + gdy / 2) @ Affine.scale(gdx, -gdy)
+    if np.issubdtype(canvas.dtype, np.floating):
+        out = align_to_grid(src, "EPSG:4326", dst_transform, (height, width), Resampling.bilinear)
+    else:
+        out = align_to_grid(
+            src.rio.write_nodata(0), "EPSG:4326", dst_transform, (height, width), Resampling.nearest
+        )
+    return np.ascontiguousarray(out.values, dtype=canvas.dtype)
 
 
 def _mosaic_to_bin(
@@ -802,6 +861,7 @@ async def get_elevation_binary(
         canvas = _mosaic_to_bin(
             policy_dir, dx, dy, build_w, build_h, x_min, y_max_val, cluster_bbox, build_scale
         )
+        canvas = _onto_meta_grid(canvas, full_meta, x_min, y_max_val, dx / build_scale, dy / build_scale)
         content = canvas.tobytes()
 
         try:
@@ -900,7 +960,8 @@ async def get_provenance_binary(
             else:
                 expected_w = expected_h = 0
             if (
-                cached.get("cell_count") == current_cells
+                cached.get("mosaic_version") == MOSAIC_VERSION
+                and cached.get("cell_count") == current_cells
                 and cached.get("width") == expected_w
                 and cached.get("height") == expected_h
                 and not _cells_newer_than(cell_mtimes, cache_bin)
@@ -938,6 +999,7 @@ async def get_provenance_binary(
         canvas = _mosaic_source_to_bin(
             policy_dir, dx, dy, build_w, build_h, x_min, y_max_val, cluster_bbox, build_scale
         )
+        canvas = _onto_meta_grid(canvas, full_meta, x_min, y_max_val, dx / build_scale, dy / build_scale)
         content = canvas.tobytes()
 
         try:
